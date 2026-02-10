@@ -7,7 +7,7 @@
 #   ansible-playbook playbooks/98_verify_uid_gid_consistency.yml
 
 - name: Gather user and group information from master node
-  hosts: master
+  hosts: controller
   gather_facts: false
   connection: local
   become: false
@@ -33,7 +33,7 @@
         msg: "Master groups: {{ master_groups.stdout_lines }}"
 
 - name: Verify UID/GID consistency on compute nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   gather_facts: false
   become: false
   tasks:
@@ -51,13 +51,13 @@
 
     - name: Compare users with master
       set_fact:
-        user_diff: "{{ node_users.stdout_lines | difference(hostvars['master'].master_users.stdout_lines) }}"
-        missing_users: "{{ hostvars['master'].master_users.stdout_lines | difference(node_users.stdout_lines) }}"
+        user_diff: "{{ node_users.stdout_lines | difference(hostvars['controller'].master_users.stdout_lines) }}"
+        missing_users: "{{ hostvars['controller'].master_users.stdout_lines | difference(node_users.stdout_lines) }}"
 
     - name: Compare groups with master
       set_fact:
-        group_diff: "{{ node_groups.stdout_lines | difference(hostvars['master'].master_groups.stdout_lines) }}"
-        missing_groups: "{{ hostvars['master'].master_groups.stdout_lines | difference(node_groups.stdout_lines) }}"
+        group_diff: "{{ node_groups.stdout_lines | difference(hostvars['controller'].master_groups.stdout_lines) }}"
+        missing_groups: "{{ hostvars['controller'].master_groups.stdout_lines | difference(node_groups.stdout_lines) }}"
 
     - name: Report inconsistencies
       debug:
@@ -70,14 +70,14 @@
       when: (user_diff | length > 0) or (missing_users | length > 0) or (group_diff | length > 0) or (missing_groups | length > 0)
 
 - name: Generate consistency report
-  hosts: master
+  hosts: controller
   gather_facts: false
   connection: local
   become: false
   tasks:
     - name: Collect all inconsistencies
       set_fact:
-        inconsistent_nodes: "{{ groups['gpu_bootstrap'] | map('extract', hostvars) | selectattr('user_diff', 'defined') | selectattr('user_diff', 'ne', []) | list + groups['gpu_bootstrap'] | map('extract', hostvars) | selectattr('group_diff', 'defined') | selectattr('group_diff', 'ne', []) | list | unique }}"
+        inconsistent_nodes: "{{ groups['compute_bootstrap'] | map('extract', hostvars) | selectattr('user_diff', 'defined') | selectattr('user_diff', 'ne', []) | list + groups['compute_bootstrap'] | map('extract', hostvars) | selectattr('group_diff', 'defined') | selectattr('group_diff', 'ne', []) | list | unique }}"
 
     - name: Display final report
       debug:
@@ -85,7 +85,7 @@
           ============================================
           UID/GID Consistency Verification Complete
           ============================================
-          Total nodes checked: {{ groups['gpu_bootstrap'] | length }}
+          Total nodes checked: {{ groups['compute_bootstrap'] | length }}
           Inconsistent nodes: {{ inconsistent_nodes | length }}
 
           {% if inconsistent_nodes | length == 0 %}

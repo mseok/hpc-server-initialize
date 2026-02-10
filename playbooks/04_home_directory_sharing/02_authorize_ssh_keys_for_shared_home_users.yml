@@ -41,7 +41,7 @@
     do_test: false
     test_count: 3
     # default: first host in gpu_bootstrap inventory group (if exists)
-    test_node: "{{ (groups.get('gpu_bootstrap', []) | first) | default('') }}"
+    test_node: "{{ (groups.get('compute_bootstrap', []) | first) | default('') }}"
 
   tasks:
     - name: List home directory entries (user candidates)

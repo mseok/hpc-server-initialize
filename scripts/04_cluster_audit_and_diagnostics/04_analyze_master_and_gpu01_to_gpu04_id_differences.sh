@@ -5,7 +5,7 @@
 # Output: text report under /tmp (or custom --output-dir)
 #
 # Example:
-#   ./scripts/analyze_master_gpu01_04_id_diff.sh --ssh-user {{ cluster_primary_user }}
+#   ./scripts/analyze_master_gpu01_04_id_diff.sh --ssh-user <cluster_user>
 
 set -euo pipefail
 

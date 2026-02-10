@@ -2,7 +2,7 @@
 # ansible-playbook playbooks/install_uv.yml
 
 - name: Install uv CLI on GPU nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: false
 

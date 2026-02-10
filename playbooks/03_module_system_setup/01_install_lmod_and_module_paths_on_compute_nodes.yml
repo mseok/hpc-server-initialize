@@ -1,6 +1,6 @@
 ---
 - name: Setup Lmod Module System on Compute Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: false
 

@@ -5,7 +5,7 @@
 #          -e "ansible_user={{ cluster_admin_user }}" -e "ansible_become_pass=<SET_SSH_PASSWORD>" --ask-pass
 
 - name: Install and Configure Slurm on Compute Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: yes
   vars_files:
     - ../group_vars/slurm.yml

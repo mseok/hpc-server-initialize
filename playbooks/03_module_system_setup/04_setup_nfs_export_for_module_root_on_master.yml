@@ -1,6 +1,6 @@
 ---
 - name: Setup NFS Server on Master for Module System
-  hosts: master
+  hosts: controller
   become: true
   gather_facts: true
 

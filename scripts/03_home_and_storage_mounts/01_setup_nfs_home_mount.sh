@@ -46,8 +46,10 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 # 설정 변수
-NFS_SERVER="{{ cluster_controller_private_ip }}"
-NFS_NETWORK="{{ cluster_private_cidr }}"
+# 필요 시 환경변수로 오버라이드 가능:
+#   NFS_SERVER=192.0.2.10 NFS_NETWORK=192.0.2.0/24 sudo ./setup_nfs_home_mount.sh
+NFS_SERVER="${NFS_SERVER:-192.0.2.10}"
+NFS_NETWORK="${NFS_NETWORK:-192.0.2.0/24}"
 MOUNT_POINT="/home"
 BACKUP_DIR="/home.local_backup"
 

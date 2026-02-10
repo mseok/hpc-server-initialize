@@ -1,6 +1,6 @@
 ---
 - name: Migrate Module System to Production on Compute Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: true
 
@@ -8,7 +8,7 @@
     staging_path: "/staging/modules"
     production_path: "/applications/modules"
     use_nfs: false  # Set to true if using NFS
-    nfs_server: "{{ hostvars['master']['ansible_host'] }}"  # Master node IP
+    nfs_server: "{{ hostvars['controller']['ansible_host'] }}"  # Master node IP
     nfs_export_path: "/staging/modules"
     profile_script: "/etc/profile.d/z10_site_modules.sh"
 
@@ -100,7 +100,7 @@
         rsync_opts:
           - "--exclude=.singularity_cache/*"
           - "--info=progress2"
-      delegate_to: master
+      delegate_to: controller
       when: not use_nfs
 
     # Common Configuration for Both Paths
@@ -176,7 +176,7 @@
         mode: '0644'
 
 - name: Verify Migration on All Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: false
   gather_facts: false
 
@@ -190,7 +190,7 @@
         executable: /bin/bash
       register: user_module_test
       changed_when: false
-      become_user: {{ cluster_primary_user }}
+      become_user: "{{ cluster_primary_user }}"
 
     - name: Report final status
       debug:

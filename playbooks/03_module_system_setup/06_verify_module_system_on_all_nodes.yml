@@ -55,11 +55,11 @@
         executable: /bin/bash
       register: module_spider
       changed_when: false
-      when: ansible_hostname != "master"
+      when: inventory_hostname != cluster_controller_host
 
     - name: Verify site modules directory exists
       stat:
-        path: "{{ '/staging/modules' if inventory_hostname == 'master' else '/applications/modules' }}"
+        path: "{{ '/staging/modules' if inventory_hostname == cluster_controller_host else '/applications/modules' }}"
       register: site_modules_check
 
     - name: Report module system status

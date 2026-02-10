@@ -5,7 +5,7 @@
 #     - Back up important data to object storage before restart
 
 - name: Setup local NVMe storage on GPU nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: true
   

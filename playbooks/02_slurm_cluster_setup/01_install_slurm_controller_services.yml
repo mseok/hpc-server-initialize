@@ -4,7 +4,7 @@
 # Usage: ansible-playbook playbooks/05_slurm_install_controller.yml
 
 - name: Install and Configure Slurm Controller
-  hosts: master
+  hosts: controller
   become: yes
   vars_files:
     - ../group_vars/slurm.yml

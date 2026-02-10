@@ -1,6 +1,6 @@
 ---
 - name: Audit UID/GID across nodes (collect getent outputs)
-  hosts: gpu_bootstrap   # 또는 master,gpu01..32가 들어있는 그룹으로 바꿔도 됨
+  hosts: compute_bootstrap   # 또는 master,gpu01..32가 들어있는 그룹으로 바꿔도 됨
   gather_facts: false
   become: true
 

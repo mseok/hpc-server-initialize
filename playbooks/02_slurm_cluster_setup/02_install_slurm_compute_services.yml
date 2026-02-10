@@ -5,7 +5,7 @@
 #          -e "ansible_user={{ cluster_admin_user }}" -e "ansible_become_pass=<SET_SSH_PASSWORD>" --ask-pass
 
 - name: Install and Configure Slurm on Compute Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: yes
   serial: 1
   vars_files:
@@ -85,7 +85,7 @@
         base64 -w0 "{{ munge_key_path }}"
       args:
         executable: /bin/bash
-      delegate_to: "{{ groups['master'] | first }}"
+      delegate_to: "{{ cluster_controller_host }}"
       become: true
       run_once: true
       no_log: true

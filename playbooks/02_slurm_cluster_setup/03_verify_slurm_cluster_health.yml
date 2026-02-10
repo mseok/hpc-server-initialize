@@ -4,7 +4,7 @@
 # Usage: ansible-playbook playbooks/07_slurm_verify.yml
 
 - name: Verify Slurm Controller
-  hosts: master
+  hosts: controller
   become: yes
 
   tasks:
@@ -62,7 +62,7 @@
         msg: "{{ accounting_test.stdout_lines }}"
 
 - name: Verify Slurm on Compute Nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: yes
   serial: 5
 

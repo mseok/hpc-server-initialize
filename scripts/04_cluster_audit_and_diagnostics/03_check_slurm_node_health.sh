@@ -12,7 +12,7 @@ Options:
   --nodes <csv>         Comma-separated node list
                         (default: gpu01,gpu02,gpu03,gpu04)
   --ssh-user <user>     SSH user (default: current ssh config/user)
-  --controller-ip <ip>  Slurm controller IP (default: {{ cluster_controller_private_ip }})
+  --controller-ip <ip>  Slurm controller IP (default: 192.0.2.10)
   --controller-port <p> Slurmctld port (default: 6817)
   -h, --help            Show this help
 EOF
@@ -20,7 +20,7 @@ EOF
 
 NODES=(gpu01 gpu02 gpu03 gpu04)
 SSH_USER="${SSH_USER:-}"
-CONTROLLER_IP="${CONTROLLER_IP:-{{ cluster_controller_private_ip }}}"
+CONTROLLER_IP="${CONTROLLER_IP:-192.0.2.10}"
 CONTROLLER_PORT="${CONTROLLER_PORT:-6817}"
 
 while [[ $# -gt 0 ]]; do

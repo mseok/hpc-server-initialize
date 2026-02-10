@@ -35,7 +35,7 @@
 #     with the mounted remote storage
 
 - name: Setup applications mount on GPU nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: true
   vars_files:

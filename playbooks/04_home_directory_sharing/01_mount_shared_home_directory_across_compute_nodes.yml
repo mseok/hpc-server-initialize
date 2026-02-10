@@ -25,7 +25,7 @@
 # ============================================================================
 
 - name: Setup NFS server on master node
-  hosts: master
+  hosts: controller
   gather_facts: false
   become: true
   connection: local
@@ -83,11 +83,11 @@
         msg: "{{ exportfs_output.stdout_lines }}"
 
 - name: Mount /home on compute nodes and setup SSH keys
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   gather_facts: false
   become: true
   vars:
-    ansible_user: {{ cluster_admin_user }}
+    ansible_user: "{{ cluster_admin_user }}"
     nfs_server: "{{ cluster_controller_private_ip }}"
     nfs_export: "/home"
     mount_point: "/home"
@@ -181,7 +181,7 @@
         msg: "Users in /home: {{ home_users.stdout_lines }}"
 
 - name: Setup SSH keys for all users
-  hosts: master
+  hosts: controller
   gather_facts: false
   become: true
   connection: local
@@ -272,7 +272,7 @@
               All users can now SSH to compute nodes without passwords.
 
 - name: Verify SSH access from master to compute nodes
-  hosts: master
+  hosts: controller
   gather_facts: false
   become: false
   connection: local
@@ -283,7 +283,7 @@
       changed_when: false
 
     - name: Test SSH access for each user (sample test)
-      shell: sudo -u {{ item }} ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=5 {{ groups['gpu_bootstrap'][0] }} "hostname" 2>&1 || echo "FAILED"
+      shell: sudo -u {{ item }} ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=5 {{ groups['compute_bootstrap'][0] }} "hostname" 2>&1 || echo "FAILED"
       register: ssh_tests
       loop: "{{ verify_users.stdout_lines[:3] }}"  # Test first 3 users only
       changed_when: false
@@ -298,7 +298,7 @@
           {% endfor %}
 
 - name: Final summary
-  hosts: master
+  hosts: controller
   gather_facts: false
   become: false
   connection: local
@@ -319,7 +319,7 @@
           6. ✓ SSH keys added to authorized_keys
 
           Nodes configured:
-          {{ groups['gpu_bootstrap'] | join(', ') }}
+          {{ groups['compute_bootstrap'] | join(', ') }}
 
           Testing:
           # SSH to any compute node as any user (no password)

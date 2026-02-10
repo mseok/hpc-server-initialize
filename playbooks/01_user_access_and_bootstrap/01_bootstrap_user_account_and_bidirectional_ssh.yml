@@ -37,11 +37,11 @@
 #   - Use --limit to target different hosts: regex patterns (~pattern) or explicit lists (host1,host2,host3)
 
 - name: Bootstrap user on GPU nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: false
   vars:
-    ansible_user: {{ cluster_admin_user }}
+    ansible_user: "{{ cluster_admin_user }}"
   tasks:
     - name: Validate target_username parameter
       fail:
@@ -55,7 +55,7 @@
       register: master_user
       changed_when: false
       failed_when: master_user.rc != 0
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -79,7 +79,7 @@
         getent group {{ target_user_profile.gid }} | cut -d: -f1
       register: master_group
       changed_when: false
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -93,7 +93,7 @@
         id -Gn {{ target_username }}
       register: user_groups
       changed_when: false
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -103,7 +103,7 @@
       register: group_gids
       loop: "{{ user_groups.stdout.split() }}"
       changed_when: false
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -117,7 +117,7 @@
       stat:
         path: "/home/{{ target_username }}/.ssh/id_rsa"
       register: ssh_privkey_check
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -125,7 +125,7 @@
       stat:
         path: "/home/{{ target_username }}/.ssh/id_rsa.pub"
       register: ssh_pubkey_check
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -142,7 +142,7 @@
         mode: '0700'
         state: directory
       when: not ssh_keys_exist
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -152,7 +152,7 @@
       args:
         creates: "/home/{{ target_username }}/.ssh/id_rsa"
       when: not ssh_keys_exist
-      delegate_to: master
+      delegate_to: controller
       become: true
       become_user: "{{ target_username }}"
       run_once: true
@@ -167,7 +167,7 @@
         - id_rsa
         - id_rsa.pub
       when: not ssh_keys_exist
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -175,7 +175,7 @@
       slurp:
         src: "/home/{{ target_username }}/.ssh/id_rsa.pub"
       register: ssh_pubkey
-      delegate_to: master
+      delegate_to: controller
       become: true
       run_once: true
 
@@ -344,7 +344,7 @@
       run_once: true
 
 - name: Enable reverse SSH access (GPU nodes → master)
-  hosts: master
+  hosts: controller
   gather_facts: false
   connection: local
   become: false
@@ -375,7 +375,7 @@
         key: "{{ hostvars[item].gpu_pubkeys.content | b64decode }}"
         comment: "{{ item }}"
         state: present
-      loop: "{{ groups['gpu_bootstrap'] }}"
+      loop: "{{ groups['compute_bootstrap'] }}"
       when: hostvars[item].gpu_pubkeys is defined
 
     - name: Ensure authorized_keys has correct permissions
@@ -398,7 +398,7 @@
         msg: |
           ✓ Reverse SSH access enabled!
           - GPU nodes can now SSH/SCP to master without passwords
-          - Public keys from {{ groups['gpu_bootstrap'] | length }} GPU nodes added to master's authorized_keys
+          - Public keys from {{ groups['compute_bootstrap'] | length }} GPU nodes added to master's authorized_keys
           - Verified: {{ gpu_key_count.stdout }} GPU public keys in /home/{{ target_username }}/.ssh/authorized_keys
           - Permissions: /home/{{ target_username }}/.ssh (0700), authorized_keys (0600)
 

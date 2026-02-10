@@ -28,11 +28,11 @@
 #   - Safe to run multiple times (idempotent)
 
 - name: Create user scratch directories on compute nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: false
   vars:
-    ansible_user: {{ cluster_admin_user }}
+    ansible_user: "{{ cluster_admin_user }}"
   tasks:
     - name: Ensure /scratch base directory exists
       file:
@@ -93,7 +93,7 @@
     - name: Collect all users across all nodes
       set_fact:
         all_users: "{{ all_users | default([]) + hostvars[item].users_data | default([]) | map(attribute='username') | list }}"
-      loop: "{{ groups['gpu_bootstrap'] }}"
+      loop: "{{ groups['compute_bootstrap'] }}"
 
     - name: Get unique user list
       set_fact:
@@ -105,7 +105,7 @@
           ========================================
           Scratch Directory Creation Summary
           ========================================
-          Nodes processed: {{ groups['gpu_bootstrap'] | length }}
+          Nodes processed: {{ groups['compute_bootstrap'] | length }}
           Unique users found: {{ unique_users | default([]) | length }}
 
           User list: {{ unique_users | default([]) | join(', ') }}

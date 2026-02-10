@@ -36,7 +36,7 @@
 #   - All credentials stored in group_vars/storage.yml
 
 - name: Setup storage mount on GPU nodes
-  hosts: gpu_bootstrap
+  hosts: compute_bootstrap
   become: true
   gather_facts: true
   vars_files:
