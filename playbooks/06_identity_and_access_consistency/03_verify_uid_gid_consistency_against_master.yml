@@ -1,0 +1,97 @@
+---
+# Verify UID/GID consistency across the cluster
+# This playbook checks that all users and groups have consistent UID/GID values
+# across master and all compute nodes to prevent permission issues on NFS shares
+#
+# Usage:
+#   ansible-playbook playbooks/98_verify_uid_gid_consistency.yml
+
+- name: Gather user and group information from master node
+  hosts: master
+  gather_facts: false
+  connection: local
+  become: false
+  tasks:
+    - name: Get all users from master (UID >= 1000)
+      shell: |
+        getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 {print $1":"$3":"$4}' | sort -t: -k2 -n
+      register: master_users
+      changed_when: false
+
+    - name: Get all groups from master (GID >= 1000)
+      shell: |
+        getent group | awk -F: '$3 >= 1000 && $3 < 65534 {print $1":"$3}' | sort -t: -k2 -n
+      register: master_groups
+      changed_when: false
+
+    - name: Display master node users
+      debug:
+        msg: "Master users: {{ master_users.stdout_lines }}"
+
+    - name: Display master node groups
+      debug:
+        msg: "Master groups: {{ master_groups.stdout_lines }}"
+
+- name: Verify UID/GID consistency on compute nodes
+  hosts: gpu_bootstrap
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Get all users from compute nodes (UID >= 1000)
+      shell: |
+        getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 {print $1":"$3":"$4}' | sort -t: -k2 -n
+      register: node_users
+      changed_when: false
+
+    - name: Get all groups from compute nodes (GID >= 1000)
+      shell: |
+        getent group | awk -F: '$3 >= 1000 && $3 < 65534 {print $1":"$3}' | sort -t: -k2 -n
+      register: node_groups
+      changed_when: false
+
+    - name: Compare users with master
+      set_fact:
+        user_diff: "{{ node_users.stdout_lines | difference(hostvars['master'].master_users.stdout_lines) }}"
+        missing_users: "{{ hostvars['master'].master_users.stdout_lines | difference(node_users.stdout_lines) }}"
+
+    - name: Compare groups with master
+      set_fact:
+        group_diff: "{{ node_groups.stdout_lines | difference(hostvars['master'].master_groups.stdout_lines) }}"
+        missing_groups: "{{ hostvars['master'].master_groups.stdout_lines | difference(node_groups.stdout_lines) }}"
+
+    - name: Report inconsistencies
+      debug:
+        msg: |
+          Node: {{ inventory_hostname }}
+          Extra users not on master: {{ user_diff | default([]) }}
+          Missing users from master: {{ missing_users | default([]) }}
+          Extra groups not on master: {{ group_diff | default([]) }}
+          Missing groups from master: {{ missing_groups | default([]) }}
+      when: (user_diff | length > 0) or (missing_users | length > 0) or (group_diff | length > 0) or (missing_groups | length > 0)
+
+- name: Generate consistency report
+  hosts: master
+  gather_facts: false
+  connection: local
+  become: false
+  tasks:
+    - name: Collect all inconsistencies
+      set_fact:
+        inconsistent_nodes: "{{ groups['gpu_bootstrap'] | map('extract', hostvars) | selectattr('user_diff', 'defined') | selectattr('user_diff', 'ne', []) | list + groups['gpu_bootstrap'] | map('extract', hostvars) | selectattr('group_diff', 'defined') | selectattr('group_diff', 'ne', []) | list | unique }}"
+
+    - name: Display final report
+      debug:
+        msg: |
+          ============================================
+          UID/GID Consistency Verification Complete
+          ============================================
+          Total nodes checked: {{ groups['gpu_bootstrap'] | length }}
+          Inconsistent nodes: {{ inconsistent_nodes | length }}
+
+          {% if inconsistent_nodes | length == 0 %}
+          ✓ all_nodes_group NODES ARE CONSISTENT WITH MASTER!
+          {% else %}
+          ✗ INCONSISTENCIES DETECTED!
+          Please review the output above for details.
+          {% endif %}
+          ============================================

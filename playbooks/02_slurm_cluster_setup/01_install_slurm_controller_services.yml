@@ -1,0 +1,132 @@
+---
+# Playbook: 05_slurm_install_controller.yml
+# Description: Install and configure Slurm controller (slurmctld) and database (slurmdbd)
+# Usage: ansible-playbook playbooks/05_slurm_install_controller.yml
+
+- name: Install and Configure Slurm Controller
+  hosts: master
+  become: yes
+  vars_files:
+    - ../group_vars/slurm.yml
+
+  tasks:
+    - name: Install MariaDB server
+      apt:
+        name: mariadb-server
+        state: present
+        update_cache: yes
+
+    - name: Start and enable MariaDB service
+      systemd:
+        name: mariadb
+        state: started
+        enabled: yes
+
+    - name: Create Slurm accounting database
+      mysql_db:
+        name: "{{ slurm_db_name }}"
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+
+    - name: Create Slurm database user
+      mysql_user:
+        name: "{{ slurm_db_user }}"
+        password: "{{ slurm_db_password }}"
+        priv: "{{ slurm_db_name }}.*:all_nodes_group"
+        host: localhost
+        connection: local
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+
+    - name: Install Slurm controller packages
+      apt:
+        name: "{{ slurm_packages.controller }}"
+        state: present
+        update_cache: yes
+
+    - name: Create slurm group with specific GID
+      group:
+        name: "{{ slurm_user }}"
+        gid: "{{ slurm_gid }}"
+        state: present
+
+    - name: Create slurm user with specific UID
+      user:
+        name: "{{ slurm_user }}"
+        uid: "{{ slurm_uid }}"
+        group: "{{ slurm_user }}"
+        system: yes
+        create_home: no
+        shell: /bin/false
+
+    - name: Create Slurm directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ slurm_user }}"
+        group: "{{ slurm_user }}"
+        mode: '0755'
+      loop:
+        - "{{ slurm_spool_dir }}/ctld"
+        - "{{ slurm_spool_dir }}/d"
+        - "{{ slurm_log_dir }}"
+
+    - name: Deploy slurm.conf
+      copy:
+        src: /etc/slurm/slurm.conf
+        dest: "{{ slurm_conf_dir }}/slurm.conf"
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Deploy slurmdbd.conf
+      copy:
+        src: /etc/slurm/slurmdbd.conf
+        dest: "{{ slurm_conf_dir }}/slurmdbd.conf"
+        owner: "{{ slurm_user }}"
+        group: "{{ slurm_user }}"
+        mode: '0600'
+
+    - name: Deploy cgroup.conf
+      copy:
+        src: /etc/slurm/cgroup.conf
+        dest: "{{ slurm_conf_dir }}/cgroup.conf"
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Deploy gres.conf
+      copy:
+        src: /etc/slurm/gres.conf
+        dest: "{{ slurm_conf_dir }}/gres.conf"
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Start and enable slurmdbd service
+      systemd:
+        name: slurmdbd
+        state: started
+        enabled: yes
+
+    - name: Wait for slurmdbd to initialize
+      wait_for:
+        port: 6819
+        delay: 5
+        timeout: 30
+
+    - name: Start and enable slurmctld service
+      systemd:
+        name: slurmctld
+        state: started
+        enabled: yes
+
+    - name: Verify slurmctld is running
+      systemd:
+        name: slurmctld
+        state: started
+      register: slurmctld_status
+
+    - name: Display controller status
+      debug:
+        msg: "Slurm controller is {{ slurmctld_status.status.ActiveState }}"

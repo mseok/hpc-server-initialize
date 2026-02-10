@@ -1,0 +1,480 @@
+# Setup S3 object storage mount on GPU nodes using rclone
+# This playbook automates the complete setup of rclone-based storage mounting
+#
+# Usage:
+#   ansible-playbook playbooks/40_setup_storage_mount.yml
+#
+# Examples:
+#   # Test on single node (dry-run)
+#   ansible-playbook playbooks/40_setup_storage_mount.yml --limit gpu05 --check
+#
+#   # Deploy to single node
+#   ansible-playbook playbooks/40_setup_storage_mount.yml --limit gpu05
+#
+#   # Deploy to all gpu_bootstrap nodes (compute cluster nodes)
+#   ansible-playbook playbooks/40_setup_storage_mount.yml
+#
+#   # Deploy with verbose output
+#   ansible-playbook playbooks/40_setup_storage_mount.yml -v
+#
+# What this playbook does:
+#   1. Install dependencies (rclone, awscli, fuse)
+#   2. Configure FUSE to allow non-root mounts
+#   3. Create lab groups (team_alpha, team_beta, etc.)
+#   4. Add admin user to all groups
+#   5. Deploy rclone and AWS CLI configurations
+#   6. Create /storage directory structure with proper permissions
+#   7. Deploy systemd service files for automatic mounting
+#   8. Enable and start mount services
+#   9. Verify all mounts are working
+#   10. Test read/write permissions for each group
+#
+# Note:
+#   - Targets gpu_bootstrap group by default (compute cluster nodes)
+#   - Uses systemd for persistent mounts (survives reboots)
+#   - Automatically handles mount conflicts (unmounts before remounting)
+#   - All credentials stored in group_vars/storage.yml
+
+- name: Setup storage mount on GPU nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../group_vars/storage.yml
+  
+  tasks:
+    # ============================================================
+    # Phase 1: Install dependencies
+    # ============================================================
+    
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      tags: [install, deps]
+    
+    - name: Install required packages
+      apt:
+        name:
+          - curl
+          - unzip
+          - fuse3
+        state: present
+      tags: [install, deps]
+    
+    - name: Check if rclone is installed
+      command: which rclone
+      register: rclone_check
+      failed_when: false
+      changed_when: false
+      tags: [install, rclone]
+    
+    - name: Install rclone
+      shell: |
+        curl https://rclone.org/install.sh | bash
+      args:
+        creates: /usr/bin/rclone
+      when: rclone_check.rc != 0
+      tags: [install, rclone]
+    
+    - name: Check if AWS CLI is installed
+      command: which aws
+      register: awscli_check
+      failed_when: false
+      changed_when: false
+      tags: [install, awscli]
+    
+    - name: Download AWS CLI installer
+      get_url:
+        url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+        dest: /tmp/awscliv2.zip
+        mode: '0644'
+      when: awscli_check.rc != 0
+      tags: [install, awscli]
+    
+    - name: Extract AWS CLI installer
+      unarchive:
+        src: /tmp/awscliv2.zip
+        dest: /tmp/
+        remote_src: yes
+      when: awscli_check.rc != 0
+      tags: [install, awscli]
+    
+    - name: Install AWS CLI
+      command: /tmp/aws/install
+      args:
+        creates: /usr/local/bin/aws
+      when: awscli_check.rc != 0
+      tags: [install, awscli]
+    
+    - name: Clean up AWS CLI installer
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/awscliv2.zip
+        - /tmp/aws
+      when: awscli_check.rc != 0
+      tags: [install, awscli]
+    
+    # ============================================================
+    # Phase 2: Configure FUSE
+    # ============================================================
+    
+    - name: Enable user_allow_other in /etc/fuse.conf
+      lineinfile:
+        path: /etc/fuse.conf
+        regexp: '^#?user_allow_other'
+        line: 'user_allow_other'
+        state: present
+        create: yes
+        mode: '0644'
+      tags: [config, fuse]
+    
+    # ============================================================
+    # Phase 3: Create groups and add admin user
+    # ============================================================
+    
+    - name: Create lab groups
+      group:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ storage_lab_groups }}"
+      tags: [groups]
+
+    - name: Wait for groups to be fully created
+      pause:
+        seconds: 2
+      tags: [groups]
+    
+    - name: Verify groups exist
+      command: "getent group {{ item }}"
+      loop: "{{ storage_lab_groups }}"
+      register: group_check
+      changed_when: false
+      failed_when: group_check.rc != 0
+      tags: [groups]
+    
+    - name: Add admin user to all lab groups
+      user:
+        name: "{{ storage_admin_user }}"
+        groups: "{{ storage_lab_groups }}"
+        append: yes
+      tags: [groups]
+    
+    # ============================================================
+    # Phase 4: Deploy configuration files
+    # ============================================================
+    
+    - name: Get admin user home directory
+      shell: "getent passwd {{ storage_admin_user }} | cut -d: -f6"
+      register: admin_home_result
+      changed_when: false
+      tags: [config]
+    
+    - name: Set admin home directory fact
+      set_fact:
+        storage_admin_home: "{{ admin_home_result.stdout }}"
+        storage_admin_uid: "{{ ansible_facts.getent_passwd[storage_admin_user][1] if ansible_facts.getent_passwd is defined else lookup('pipe', 'id -u ' + storage_admin_user) }}"
+      tags: [config]
+    
+    - name: Create rclone config directory
+      file:
+        path: "{{ storage_admin_home }}/.config/rclone"
+        state: directory
+        owner: "{{ storage_admin_user }}"
+        group: "{{ storage_admin_user }}"
+        mode: '0700'
+      tags: [config, rclone]
+    
+    - name: Deploy rclone configuration
+      template:
+        src: ../files/rclone.conf.j2
+        dest: "{{ storage_admin_home }}/.config/rclone/rclone.conf"
+        owner: "{{ storage_admin_user }}"
+        group: "{{ storage_admin_user }}"
+        mode: '0600'
+      tags: [config, rclone]
+    
+    - name: Create AWS CLI config directory
+      file:
+        path: "{{ storage_admin_home }}/.aws"
+        state: directory
+        owner: "{{ storage_admin_user }}"
+        group: "{{ storage_admin_user }}"
+        mode: '0700'
+      tags: [config, awscli]
+    
+    - name: Deploy AWS CLI config
+      template:
+        src: ../files/aws_config.j2
+        dest: "{{ storage_admin_home }}/.aws/config"
+        owner: "{{ storage_admin_user }}"
+        group: "{{ storage_admin_user }}"
+        mode: '0600'
+      tags: [config, awscli]
+    
+    - name: Deploy AWS CLI credentials
+      template:
+        src: ../files/aws_credentials.j2
+        dest: "{{ storage_admin_home }}/.aws/credentials"
+        owner: "{{ storage_admin_user }}"
+        group: "{{ storage_admin_user }}"
+        mode: '0600'
+      tags: [config, awscli]
+    
+    # ============================================================
+    # Phase 5: Create storage directory structure
+    # ============================================================
+    
+    - name: Create base /storage directory
+      file:
+        path: /storage
+        state: directory
+        owner: "{{ storage_admin_user }}"
+        mode: '0755'
+      tags: [storage, dirs]
+    
+        # - name: Create mount point directories
+        #   file:
+        #     path: "{{ item.path }}"
+        #     state: directory
+        #     owner: "{{ storage_admin_user }}"
+        #     group: "{{ item.group }}"
+        #     mode: "{{ item.mode }}"
+        #   loop: "{{ storage_mounts }}"
+        #   tags: [storage, dirs]
+    - name: Create mount point directories
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ storage_admin_user }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ storage_mounts }}"
+      failed_when: false
+      tags: [storage, dirs]
+    
+    # ============================================================
+    # Phase 6: Unmount any existing mounts (conflict prevention)
+    # ============================================================
+    
+    - name: Check for existing mounts
+      shell: "mountpoint -q {{ item.path }} && echo 'mounted' || echo 'not_mounted'"
+      register: mount_status
+      loop: "{{ storage_mounts }}"
+      changed_when: false
+      failed_when: false
+      tags: [mount, unmount]
+    
+    - name: Unmount existing mounts
+      command: "umount {{ item.item.path }}"
+      when: item.stdout == 'mounted'
+      loop: "{{ mount_status.results }}"
+      failed_when: false
+      tags: [mount, unmount]
+    
+    # ============================================================
+    # Phase 7: Deploy systemd service files
+    # ============================================================
+    
+    - name: Get GID for each mount group
+      shell: "getent group {{ item.group }} | cut -d: -f3"
+      register: group_gids
+      loop: "{{ storage_mounts }}"
+      changed_when: false
+      tags: [systemd]
+    
+        # - name: Prepare mount items with GIDs
+        #   set_fact:
+        #     storage_mounts_with_gids: "{{ storage_mounts | zip(group_gids.results | map(attribute='stdout')) | map('combine') | list }}"
+        #   tags: [systemd]
+        # 
+        # - name: Deploy systemd service files for each mount
+        #   template:
+        #     src: ../files/systemd/rclone-mount@.service.j2
+        #     dest: "/etc/systemd/system/rclone-mount-{{ item.name }}.service"
+        #     owner: root
+        #     group: root
+        #     mode: '0644'
+        #   loop: "{{ storage_mounts }}"
+        #   vars:
+        #     item: "{{ storage_mounts[ansible_loop.index0] | combine({'gid': group_gids.results[ansible_loop.index0].stdout}) }}"
+        #   tags: [systemd]
+        #   notify: Reload systemd
+        # - name: Deploy systemd service files for each mount
+        #   template:
+        #     src: ../files/systemd/rclone-mount@.service.j2
+        #     dest: "/etc/systemd/system/rclone-mount-{{ item.0.name }}.service"
+        #     owner: root
+        #     group: root
+        #     mode: '0644'
+        #   loop: "{{ storage_mounts | zip(group_gids.results) | list }}"
+        #   loop_control:
+        #     loop_var: item
+        #   vars:
+        #     item: "{{ item.0 | combine({'gid': item.1.stdout}) }}"
+        #   tags: [systemd]
+        #   notify: Reload systemd
+    - name: Deploy systemd service files for each mount
+      template:
+        src: ../files/systemd/rclone-mount@.service.j2
+        dest: "/etc/systemd/system/rclone-mount-{{ mount_item.name }}.service"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ storage_mounts | zip(group_gids.results) | list }}"
+      loop_control:
+        loop_var: mount_pair
+      vars:
+        item: "{{ mount_pair.0 | combine({'gid': mount_pair.1.stdout}) }}"
+        mount_item: "{{ mount_pair.0 }}"
+      tags: [systemd]
+      notify: Reload systemd
+    
+    # ============================================================
+    # Phase 8: Enable and start mount services
+    # ============================================================
+    
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+      tags: [systemd, mount]
+    
+    - name: Enable mount services
+      systemd:
+        name: "rclone-mount-{{ item.name }}.service"
+        enabled: yes
+      loop: "{{ storage_mounts }}"
+      tags: [systemd, mount]
+    
+    - name: Start mount services
+      systemd:
+        name: "rclone-mount-{{ item.name }}.service"
+        state: started
+      loop: "{{ storage_mounts }}"
+      register: mount_results
+      tags: [systemd, mount]
+    
+    - name: Wait for mounts to be ready
+      wait_for:
+        timeout: 10
+      tags: [mount, verify]
+    
+    # ============================================================
+    # Phase 9: Verify mounts
+    # ============================================================
+    
+    - name: Verify mount points are mounted
+      command: "mountpoint -q {{ item.path }}"
+      register: mount_verify
+      loop: "{{ storage_mounts }}"
+      changed_when: false
+      tags: [verify]
+    
+    - name: Check mount status with df
+      command: df -h
+      register: df_output
+      changed_when: false
+      tags: [verify]
+    
+    - name: Display mount status
+      debug:
+        msg: |
+          ✓ Mount verification completed
+          
+          Mounted filesystems:
+          {{ df_output.stdout }}
+      tags: [verify]
+    
+    - name: List /storage contents
+      command: ls -la /storage
+      register: storage_contents
+      changed_when: false
+      tags: [verify]
+    
+    - name: Display /storage directory structure
+      debug:
+        msg: |
+          ✓ /storage directory structure:
+          {{ storage_contents.stdout }}
+      tags: [verify]
+    
+    # ============================================================
+    # Phase 10: Permission testing
+    # ============================================================
+    
+    - name: Test write permissions for each lab mount
+      shell: |
+        su - {{ storage_admin_user }} -c "touch {{ item.path }}/.test_write_$(date +%s) && echo 'SUCCESS' || echo 'FAILED'"
+      register: write_tests
+      loop: "{{ storage_mounts }}"
+      when: not item.read_only
+      changed_when: false
+      failed_when: false
+      tags: [verify, test]
+    
+    - name: Display write test results
+      debug:
+        msg: |
+          ✓ Write permission test for {{ item.item.name }}:
+          Result: {{ item.stdout }}
+      loop: "{{ write_tests.results }}"
+      when: item.item is defined and not item.item.read_only
+      tags: [verify, test]
+    
+    - name: Test read permissions for share mount
+      command: "ls {{ item.path }}"
+      register: read_tests
+      loop: "{{ storage_mounts }}"
+      when: item.read_only
+      changed_when: false
+      failed_when: false
+      tags: [verify, test]
+    
+        # - name: Clean up test files
+        #   shell: "find {{ item.path }} -name '.test_write_*' -delete"
+        #   loop: "{{ storage_mounts }}"
+        #   when: not item.read_only
+        #   changed_when: false
+        #   failed_when: false
+        #   tags: [verify, test, cleanup]
+    
+    # ============================================================
+    # Phase 11: Display summary
+    # ============================================================
+    
+    - name: Display setup completion summary
+      debug:
+        msg: |
+          ════════════════════════════════════════════════════════════
+          ✓ Storage mount setup completed successfully!
+          ════════════════════════════════════════════════════════════
+          
+          Summary:
+          - Installed: rclone, AWS CLI, FUSE
+          - Created groups: {{ storage_lab_groups | join(', ') }}
+          - Admin user: {{ storage_admin_user }}
+          - Mount points: {{ storage_mounts | length }}
+          - Services enabled: {{ storage_mounts | length }} rclone-mount-*.service
+          
+          Mount points:
+          {% for mount in storage_mounts %}
+          - {{ mount.path }} ({{ mount.group }}, {{ 'read-only' if mount.read_only else 'read-write' }})
+          {% endfor %}
+          
+          Next steps:
+          1. Verify mounts: df -h | grep rclone
+          2. Check service status: systemctl status rclone-mount-*.service
+          3. View logs: journalctl -u rclone-mount-*.service
+          4. Test access: ls -la /storage
+          
+          Note: Mounts will persist across reboots (systemd managed)
+          ════════════════════════════════════════════════════════════
+      run_once: true
+      tags: [summary]
+
+  handlers:
+    - name: Reload systemd
+      systemd:
+        daemon_reload: yes

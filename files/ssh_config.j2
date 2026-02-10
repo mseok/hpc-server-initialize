@@ -1,0 +1,6 @@
+# Managed by Ansible
+Host {{ item }}
+  HostName {{ hostvars[item].ansible_host }}
+  User {{ hpc_ssh_user }}
+  StrictHostKeyChecking no
+  UserKnownHostsFile=/dev/null

@@ -1,0 +1,114 @@
+---
+- name: Audit UID/GID across nodes (collect getent outputs)
+  hosts: gpu_bootstrap   # 또는 master,gpu01..32가 들어있는 그룹으로 바꿔도 됨
+  gather_facts: false
+  become: true
+
+  vars:
+    audit_dir: "/tmp/uidgid_audit_{{ lookup('pipe', 'date +%F_%H%M%S') }}"
+    # 사람 계정만 보고 싶으면 1000~ 이상으로 필터
+    uid_min: 1000
+    gid_min: 1000
+
+  tasks:
+    - name: Ensure local audit directory exists on controller
+      delegate_to: localhost
+      run_once: true
+      ansible.builtin.file:
+        path: "{{ audit_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Collect passwd entries (UID >= uid_min)
+      ansible.builtin.shell: |
+        getent passwd | awk -F: -v H="{{ inventory_hostname }}" -v MIN="{{ uid_min }}" '
+          $3>=MIN {print H "\t" $1 "\t" $3 "\t" $4 "\t" $6 "\t" $7}
+        '
+      register: passwd_dump
+      changed_when: false
+
+    - name: Collect group entries (GID >= gid_min)
+      ansible.builtin.shell: |
+        getent group | awk -F: -v H="{{ inventory_hostname }}" -v MIN="{{ gid_min }}" '
+          $3>=MIN {print H "\t" $1 "\t" $3 "\t" $4}
+        '
+      register: group_dump
+      changed_when: false
+
+    - name: Write passwd dump to controller
+      delegate_to: localhost
+      ansible.builtin.copy:
+        dest: "{{ audit_dir }}/passwd.tsv"
+        content: "{{ (lookup('file', audit_dir + '/passwd.tsv', errors='ignore') | default('')) ~ passwd_dump.stdout ~ '\n' }}"
+        mode: "0644"
+
+    - name: Write group dump to controller
+      delegate_to: localhost
+      ansible.builtin.copy:
+        dest: "{{ audit_dir }}/group.tsv"
+        content: "{{ (lookup('file', audit_dir + '/group.tsv', errors='ignore') | default('')) ~ group_dump.stdout ~ '\n' }}"
+        mode: "0644"
+
+    - name: Analyze collisions on controller (UID/GID conflicts + name mismatches)
+      delegate_to: localhost
+      run_once: true
+      ansible.builtin.shell: |
+        set -euo pipefail
+        echo "=== Audit dir: {{ audit_dir }} ==="
+        echo "[Files] passwd.tsv, group.tsv saved."
+
+        echo
+        echo "## (A) UID collision: same UID used by different usernames"
+        awk -F'\t' '
+          {uid=$3; user=$2; users[uid]=users[uid] " " user; hosts[uid]=hosts[uid] " " $1}
+          END{
+            for(uid in users){
+              split(users[uid], a, " "); delete u; n=0
+              for(i in a) if(a[i]!=""){ if(!(a[i] in u)){u[a[i]]=1; n++} }
+              if(n>1) print "UID_COLLISION\t" uid "\tusers:" users[uid] "\thosts:" hosts[uid]
+            }
+          }
+        ' "{{ audit_dir }}/passwd.tsv" | sort -V || true
+
+        echo
+        echo "## (B) Username mismatch: same username has different UIDs"
+        awk -F'\t' '
+          {user=$2; uid=$3; uids[user]=uids[user] " " uid; hosts[user]=hosts[user] " " $1}
+          END{
+            for(user in uids){
+              split(uids[user], a, " "); delete u; n=0
+              for(i in a) if(a[i]!=""){ if(!(a[i] in u)){u[a[i]]=1; n++} }
+              if(n>1) print "USER_UID_MISMATCH\t" user "\tuids:" uids[user] "\thosts:" hosts[user]
+            }
+          }
+        ' "{{ audit_dir }}/passwd.tsv" | sort || true
+
+        echo
+        echo "## (C) GID collision: same GID used by different group names"
+        awk -F'\t' '
+          {gid=$3; g=$2; groups[gid]=groups[gid] " " g; hosts[gid]=hosts[gid] " " $1}
+          END{
+            for(gid in groups){
+              split(groups[gid], a, " "); delete u; n=0
+              for(i in a) if(a[i]!=""){ if(!(a[i] in u)){u[a[i]]=1; n++} }
+              if(n>1) print "GID_COLLISION\t" gid "\tgroups:" groups[gid] "\thosts:" hosts[gid]
+            }
+          }
+        ' "{{ audit_dir }}/group.tsv" | sort -V || true
+
+        echo
+        echo "## (D) Group name mismatch: same group name has different GIDs"
+        awk -F'\t' '
+          {g=$2; gid=$3; gids[g]=gids[g] " " gid; hosts[g]=hosts[g] " " $1}
+          END{
+            for(g in gids){
+              split(gids[g], a, " "); delete u; n=0
+              for(i in a) if(a[i]!=""){ if(!(a[i] in u)){u[a[i]]=1; n++} }
+              if(n>1) print "GROUP_GID_MISMATCH\t" g "\tgids:" gids[g] "\thosts:" hosts[g]
+            }
+          }
+        ' "{{ audit_dir }}/group.tsv" | sort || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+

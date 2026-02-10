@@ -1,0 +1,139 @@
+---
+- name: Setup NFS Server on Master for Module System
+  hosts: master
+  become: true
+  gather_facts: true
+
+  vars:
+    nfs_export_path: "/staging/modules"
+    nfs_network: "{{ cluster_private_cidr }}"
+    nfs_options: "rw,sync,no_root_squash,no_subtree_check"
+
+  tasks:
+    - name: Install NFS server packages
+      apt:
+        name:
+          - nfs-kernel-server
+          - nfs-common
+        state: present
+        update_cache: yes
+
+    - name: Ensure staging modules directory exists
+      stat:
+        path: "{{ nfs_export_path }}"
+      register: staging_check
+      failed_when: not staging_check.stat.exists
+
+    - name: Display export configuration
+      debug:
+        msg: |
+          NFS Export Configuration:
+          Path: {{ nfs_export_path }}
+          Network: {{ nfs_network }}
+          Options: {{ nfs_options }}
+
+    - name: Backup existing /etc/exports
+      copy:
+        src: /etc/exports
+        dest: /etc/exports.backup.{{ ansible_date_time.epoch }}
+        remote_src: yes
+      when: "/etc/exports is file"
+      ignore_errors: yes
+
+    - name: Configure NFS exports
+      lineinfile:
+        path: /etc/exports
+        line: "{{ nfs_export_path }} {{ nfs_network }}({{ nfs_options }})"
+        create: yes
+        owner: root
+        group: root
+        mode: '0644'
+        backup: yes
+      notify: reload nfs exports
+
+    - name: Start and enable NFS server
+      systemd:
+        name: nfs-kernel-server
+        state: started
+        enabled: yes
+
+    - name: Export NFS shares immediately
+      command: exportfs -ra
+      changed_when: false
+
+    - name: Display current NFS exports
+      command: exportfs -v
+      register: exports_list
+      changed_when: false
+
+    - name: Show NFS export status
+      debug:
+        msg: "{{ exports_list.stdout_lines }}"
+
+    - name: Verify NFS server is listening
+      wait_for:
+        port: 2049
+        timeout: 10
+        msg: "NFS server not listening on port 2049"
+
+    - name: Display firewall reminder
+      debug:
+        msg: |
+          ⚠ IMPORTANT: Ensure firewall allows NFS traffic
+          Required ports: 2049 (NFS), 111 (portmapper)
+
+          If using UFW:
+            sudo ufw allow from {{ cluster_private_cidr }} to any port nfs
+            sudo ufw allow from {{ cluster_private_cidr }} to any port 111
+
+          Test from compute node:
+            showmount -e {{ ansible_host }}
+
+    - name: Create NFS mount instructions
+      copy:
+        dest: /root/NFS_MOUNT_INSTRUCTIONS.txt
+        content: |
+          NFS Server Setup Complete
+          =========================
+
+          Export: {{ nfs_export_path }}
+          Network: {{ nfs_network }}
+          Server: {{ ansible_host }}
+
+          To mount on compute nodes:
+          ==========================
+
+          1. Install NFS client:
+             apt-get install -y nfs-common
+
+          2. Create mount point:
+             mkdir -p /applications/modules
+
+          3. Mount:
+             mount -t nfs {{ ansible_host }}:{{ nfs_export_path }} /applications/modules
+
+          4. Add to /etc/fstab:
+             {{ ansible_host }}:{{ nfs_export_path }} /applications/modules nfs defaults,_netdev 0 0
+
+          5. Test:
+             df -h /applications/modules
+             ls -la /applications/modules
+
+          Ansible Deployment:
+          ===================
+          ansible-playbook playbooks/30_migrate_compute_nodes.yml -e use_nfs=true
+
+          Troubleshooting:
+          ================
+          - Check NFS server: systemctl status nfs-kernel-server
+          - Check exports: exportfs -v
+          - Check from client: showmount -e {{ ansible_host }}
+          - Check firewall: ufw status
+          - Test mount: mount -t nfs -o ro,intr {{ ansible_host }}:{{ nfs_export_path }} /mnt
+        owner: root
+        group: root
+        mode: '0644'
+
+  handlers:
+    - name: reload nfs exports
+      command: exportfs -ra

@@ -1,0 +1,39 @@
+---
+# Slurm configuration variables
+
+slurm_version: "23.11.4"
+slurm_packages:
+  controller:
+    - slurmctld
+    - slurmdbd
+    - slurm-client
+    - slurm-wlm-basic-plugins
+    - slurm-wlm-mysql-plugin
+  compute:
+    - slurmd
+    - slurm-client
+    - slurm-wlm-basic-plugins
+
+slurm_user: slurm
+slurm_uid: 301
+slurm_gid: 301
+
+slurm_conf_dir: /etc/slurm
+slurm_spool_dir: /var/spool/slurm
+slurm_log_dir: /var/log/slurm
+slurm_state_dir: /var/spool/slurm/ctld
+slurmd_spool_dir: /var/spool/slurm/d
+
+slurm_controller_host: "{{ cluster_controller_host }}"
+slurm_controller_ip: "{{ cluster_controller_private_ip }}"
+
+slurm_db_name: slurm_acct_db
+slurm_db_user: slurm
+slurm_db_password: "{{ vault_slurm_db_password }}"
+slurm_db_host: localhost
+slurm_db_port: 3306
+
+munge_key_path: /etc/munge/munge.key
+
+cluster_name: hpc-gpu-cluster
+gpu_nodes: "compute[01-99]"

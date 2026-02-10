@@ -1,0 +1,407 @@
+---
+# Bootstrap user account on GPU nodes with bidirectional SSH access
+# This playbook creates a user account on GPU nodes and sets up bidirectional SSH:
+#   - Master → GPU nodes (passwordless SSH/SCP from master)
+#   - GPU nodes → Master (passwordless SSH/SCP from GPU nodes)
+#
+# Usage (targets compute cluster nodes by default):
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username=USERNAME" -e "ansible_ssh_pass=PASSWORD"
+#
+# Examples:
+#   # Target compute cluster nodes (default, excludes gpu01-04)
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username={{ cluster_primary_user }}" -e "ansible_ssh_pass=<SET_SSH_PASSWORD>"
+#
+#   # Target gpu05-gpu30 only (exclude gpu31-32)
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username={{ cluster_primary_user }}" -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" --limit '~gpu(0[5-9]|[12][0-9]|30)'
+#
+#   # Target gpu07-gpu10 using regex pattern
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username={{ cluster_primary_user }}" -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" --limit '~gpu0[7-9]|gpu10'
+#
+#   # Target specific hosts using explicit list (e.g., gpu04-29)
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username={{ cluster_primary_user }}" -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" --limit 'gpu04,gpu05,gpu06,gpu07,gpu08,gpu09,gpu10,gpu11,gpu12,gpu13,gpu14,gpu15,gpu16,gpu17,gpu18,gpu19,gpu20,gpu21,gpu22,gpu23,gpu24,gpu25,gpu26,gpu27,gpu28,gpu29'
+#
+#   # Include gpu01-04 if needed
+#   ansible-playbook playbooks/00_bootstrap_user.yml -e "target_username={{ cluster_primary_user }}" -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" --limit 'gpu01,gpu02,gpu03,gpu04'
+#
+# What this playbook does:
+#   - Creates user with UID/GID matching master node
+#   - Generates SSH key pair on master (4096-bit RSA) if not exists
+#   - Distributes master's public key to GPU nodes (enables master → GPU SSH/SCP)
+#   - Generates SSH key pair on each GPU node (4096-bit RSA)
+#   - Adds all GPU public keys to master's authorized_keys (enables GPU → master SSH/SCP)
+#
+# Note:
+#   - Targets gpu_bootstrap group by default (compute cluster nodes, excludes gpu01-04)
+#   - Requires target_username parameter (the user to create)
+#   - Requires password for {{ cluster_admin_user }} user (initial SSH access)
+#   - Use --limit to target different hosts: regex patterns (~pattern) or explicit lists (host1,host2,host3)
+
+- name: Bootstrap user on GPU nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user: {{ cluster_admin_user }}
+  tasks:
+    - name: Validate target_username parameter
+      fail:
+        msg: "target_username parameter is required. Usage: -e \"target_username=USERNAME\""
+      when: target_username is not defined or target_username == ''
+      run_once: true
+
+    - name: Get user information from master node
+      shell: |
+        getent passwd {{ target_username }}
+      register: master_user
+      changed_when: false
+      failed_when: master_user.rc != 0
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Parse user data
+      set_fact:
+        target_user_profile: >-
+          {{
+            dict([
+              ['name', master_user.stdout.split(':')[0]],
+              ['uid', master_user.stdout.split(':')[2]],
+              ['gid', master_user.stdout.split(':')[3]],
+              ['comment', master_user.stdout.split(':')[4]],
+              ['home', master_user.stdout.split(':')[5]],
+              ['shell', master_user.stdout.split(':')[6]]
+            ])
+          }}
+      run_once: true
+
+    - name: Get group name for GID
+      shell: |
+        getent group {{ target_user_profile.gid }} | cut -d: -f1
+      register: master_group
+      changed_when: false
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Add group name to user data
+      set_fact:
+        target_user_profile: "{{ target_user_profile | combine({'group_name': master_group.stdout}) }}"
+      run_once: true
+
+    - name: Get all groups for user
+      shell: |
+        id -Gn {{ target_username }}
+      register: user_groups
+      changed_when: false
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Get GID for each group
+      shell: |
+        getent group {{ item }} | cut -d: -f3
+      register: group_gids
+      loop: "{{ user_groups.stdout.split() }}"
+      changed_when: false
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Build supplementary groups data
+      set_fact:
+        supplementary_groups: "{{ supplementary_groups | default([]) + [{'name': item.item, 'gid': item.stdout}] }}"
+      loop: "{{ group_gids.results }}"
+      run_once: true
+
+    - name: Check if SSH private key exists on master node
+      stat:
+        path: "/home/{{ target_username }}/.ssh/id_rsa"
+      register: ssh_privkey_check
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Check if SSH public key exists on master node
+      stat:
+        path: "/home/{{ target_username }}/.ssh/id_rsa.pub"
+      register: ssh_pubkey_check
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Set SSH key exists fact
+      set_fact:
+        ssh_keys_exist: "{{ ssh_privkey_check.stat.exists and ssh_pubkey_check.stat.exists }}"
+      run_once: true
+
+    - name: Ensure .ssh directory exists on master node
+      file:
+        path: "/home/{{ target_username }}/.ssh"
+        owner: "{{ target_username }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: '0700'
+        state: directory
+      when: not ssh_keys_exist
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Generate SSH key pair if not exists
+      command: |
+        ssh-keygen -t rsa -b 4096 -f /home/{{ target_username }}/.ssh/id_rsa -N "" -C "{{ target_username }}@hpc-cluster"
+      args:
+        creates: "/home/{{ target_username }}/.ssh/id_rsa"
+      when: not ssh_keys_exist
+      delegate_to: master
+      become: true
+      become_user: "{{ target_username }}"
+      run_once: true
+
+    - name: Ensure correct ownership of SSH keys
+      file:
+        path: "/home/{{ target_username }}/.ssh/{{ item }}"
+        owner: "{{ target_username }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: "{{ '0600' if item == 'id_rsa' else '0644' }}"
+      loop:
+        - id_rsa
+        - id_rsa.pub
+      when: not ssh_keys_exist
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Read SSH public key from master node
+      slurp:
+        src: "/home/{{ target_username }}/.ssh/id_rsa.pub"
+      register: ssh_pubkey
+      delegate_to: master
+      become: true
+      run_once: true
+
+    - name: Display user info to be created
+      debug:
+        msg: |
+          Will create user: {{ target_user_profile.name }}
+          UID: {{ target_user_profile.uid }}
+          GID: {{ target_user_profile.gid }}
+          Group: {{ target_user_profile.group_name }}
+          Home: {{ target_user_profile.home }}
+          Shell: {{ target_user_profile.shell }}
+          Supplementary groups: {{ supplementary_groups | map(attribute='name') | list | join(', ') }}
+      run_once: true
+
+    - name: Check for UID conflicts on compute nodes
+      shell: |
+        getent passwd {{ target_user_profile.uid }} | cut -d: -f1
+      register: uid_check
+      failed_when: false
+      changed_when: false
+
+    - name: Fail if UID conflict exists
+      fail:
+        msg: |
+          CRITICAL: UID {{ target_user_profile.uid }} conflict detected on {{ inventory_hostname }}!
+          Expected user: {{ target_user_profile.name }}
+          Found user: {{ uid_check.stdout }}
+
+          Please manually fix this by either:
+          1. Removing the conflicting user: sudo userdel {{ uid_check.stdout }}
+          2. Changing the conflicting user's UID: sudo usermod -u <new_uid> {{ uid_check.stdout }}
+
+          Then re-run this playbook.
+      when:
+        - uid_check.stdout != ""
+        - uid_check.stdout != target_user_profile.name
+
+    - name: Check for GID conflicts on compute nodes
+      shell: |
+        getent group {{ item.gid }} | cut -d: -f1
+      register: gid_check
+      loop: "{{ supplementary_groups }}"
+      failed_when: false
+      changed_when: false
+
+    - name: Warn about GID conflicts
+      debug:
+        msg: "WARNING: GID {{ item.item.gid }} is already used by group '{{ item.stdout }}' on {{ inventory_hostname }}. Expected group: {{ item.item.name }}"
+      loop: "{{ gid_check.results }}"
+      when:
+        - item.stdout != ""
+        - item.stdout != item.item.name
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Fail if critical GID conflicts exist
+      fail:
+        msg: |
+          CRITICAL: GID {{ item.item.gid }} conflict detected on {{ inventory_hostname }}!
+          Expected: {{ item.item.name }}
+          Found: {{ item.stdout }}
+
+          Please manually fix this by either:
+          1. Removing the conflicting group: sudo groupdel {{ item.stdout }}
+          2. Changing the conflicting group's GID: sudo groupmod -g <new_gid> {{ item.stdout }}
+
+          Then re-run this playbook.
+      loop: "{{ gid_check.results }}"
+      when:
+        - item.stdout != ""
+        - item.stdout != item.item.name
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Create all groups on compute nodes
+      group:
+        name: "{{ item.name }}"
+        gid: "{{ item.gid }}"
+        state: present
+      loop: "{{ supplementary_groups }}"
+
+    - name: Create group for user
+      group:
+        name: "{{ target_user_profile.group_name }}"
+        gid: "{{ target_user_profile.gid }}"
+        state: present
+
+    - name: Create user account
+      user:
+        name: "{{ target_user_profile.name }}"
+        uid: "{{ target_user_profile.uid }}"
+        group: "{{ target_user_profile.gid }}"
+        groups: "{{ supplementary_groups | map(attribute='name') | list | difference([target_user_profile.group_name]) }}"
+        comment: "{{ target_user_profile.comment }}"
+        home: "{{ target_user_profile.home }}"
+        shell: "{{ target_user_profile.shell }}"
+        create_home: yes
+        append: yes
+        state: present
+
+    - name: Ensure .ssh directory exists
+      file:
+        path: "{{ target_user_profile.home }}/.ssh"
+        owner: "{{ target_user_profile.name }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: '0700'
+        state: directory
+
+    - name: Add SSH public key to authorized_keys
+      copy:
+        content: "{{ ssh_pubkey.content | b64decode }}"
+        dest: "{{ target_user_profile.home }}/.ssh/authorized_keys"
+        owner: "{{ target_user_profile.name }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: '0600'
+
+    - name: Ensure correct permissions on home directory
+      file:
+        path: "{{ target_user_profile.home }}"
+        owner: "{{ target_user_profile.name }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: '0700'
+        state: directory
+
+    - name: Generate SSH key pair on each GPU node for reverse access
+      command: |
+        ssh-keygen -t rsa -b 4096 -f {{ target_user_profile.home }}/.ssh/id_rsa -N "" -C "{{ target_user_profile.name }}@{{ inventory_hostname }}"
+      args:
+        creates: "{{ target_user_profile.home }}/.ssh/id_rsa"
+      become: true
+      become_user: "{{ target_user_profile.name }}"
+
+    - name: Ensure correct ownership of GPU node SSH keys
+      file:
+        path: "{{ target_user_profile.home }}/.ssh/{{ item }}"
+        owner: "{{ target_user_profile.name }}"
+        group: "{{ target_user_profile.gid }}"
+        mode: "{{ '0600' if item == 'id_rsa' else '0644' }}"
+      loop:
+        - id_rsa
+        - id_rsa.pub
+
+    - name: Read public key from GPU node
+      slurp:
+        src: "{{ target_user_profile.home }}/.ssh/id_rsa.pub"
+      register: gpu_pubkeys
+
+    - name: Display completion summary
+      debug:
+        msg: |
+          ✓ User bootstrap completed on target GPU nodes!
+          - User: {{ target_user_profile.name }}
+          - UID: {{ target_user_profile.uid }}
+          - GID: {{ target_user_profile.gid }}
+          - Primary group: {{ target_user_profile.group_name }}
+          - Supplementary groups: {{ supplementary_groups | map(attribute='name') | list | difference([target_user_profile.group_name]) | join(', ') }}
+          - Home: {{ target_user_profile.home }}
+          - SSH keys: {{ 'already existed' if ssh_keys_exist else 'newly generated' }}
+          - GPU node SSH keys: Generated for reverse access
+
+          Next steps:
+          1. Test connection: ansible gpu_bootstrap -m ping -e "ansible_user={{ target_user_profile.name }}"
+          2. Verify access: ssh {{ target_user_profile.name }}@<target_gpu_ip>
+          3. Test reverse access: ssh {{ target_user_profile.name }}@master (from GPU nodes)
+      run_once: true
+
+- name: Enable reverse SSH access (GPU nodes → master)
+  hosts: master
+  gather_facts: false
+  connection: local
+  become: false
+  tasks:
+    - name: Get user information for proper ownership
+      shell: |
+        getent passwd {{ target_username }}
+      register: target_user_info
+      changed_when: false
+      become: true
+
+    - name: Parse target user GID
+      set_fact:
+        target_gid: "{{ target_user_info.stdout.split(':')[3] }}"
+
+    - name: Ensure .ssh directory exists on master
+      file:
+        path: "/home/{{ target_username }}/.ssh"
+        owner: "{{ target_username }}"
+        group: "{{ target_gid }}"
+        mode: '0700'
+        state: directory
+      become: true
+
+    - name: Add GPU node public keys to master's authorized_keys
+      authorized_key:
+        user: "{{ target_username }}"
+        key: "{{ hostvars[item].gpu_pubkeys.content | b64decode }}"
+        comment: "{{ item }}"
+        state: present
+      loop: "{{ groups['gpu_bootstrap'] }}"
+      when: hostvars[item].gpu_pubkeys is defined
+
+    - name: Ensure authorized_keys has correct permissions
+      file:
+        path: "/home/{{ target_username }}/.ssh/authorized_keys"
+        owner: "{{ target_username }}"
+        group: "{{ target_gid }}"
+        mode: '0600'
+      become: true
+
+    - name: Count GPU public keys in authorized_keys
+      shell: |
+        grep -c "^ssh-rsa.*gpu" /home/{{ target_username }}/.ssh/authorized_keys || echo "0"
+      register: gpu_key_count
+      changed_when: false
+      become: true
+
+    - name: Display reverse SSH setup summary
+      debug:
+        msg: |
+          ✓ Reverse SSH access enabled!
+          - GPU nodes can now SSH/SCP to master without passwords
+          - Public keys from {{ groups['gpu_bootstrap'] | length }} GPU nodes added to master's authorized_keys
+          - Verified: {{ gpu_key_count.stdout }} GPU public keys in /home/{{ target_username }}/.ssh/authorized_keys
+          - Permissions: /home/{{ target_username }}/.ssh (0700), authorized_keys (0600)
+
+          Test from any GPU node:
+            ssh {{ target_username }}@master
+            scp /tmp/testfile {{ target_username }}@master:/tmp/

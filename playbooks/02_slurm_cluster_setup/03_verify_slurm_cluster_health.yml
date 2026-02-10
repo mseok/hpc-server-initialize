@@ -1,0 +1,99 @@
+---
+# Playbook: 07_slurm_verify.yml
+# Description: Verify Slurm cluster health and configuration
+# Usage: ansible-playbook playbooks/07_slurm_verify.yml
+
+- name: Verify Slurm Controller
+  hosts: master
+  become: yes
+
+  tasks:
+    - name: Check slurmctld service status
+      systemd:
+        name: slurmctld
+      register: slurmctld_status
+
+    - name: Check slurmdbd service status
+      systemd:
+        name: slurmdbd
+      register: slurmdbd_status
+
+    - name: Display controller service status
+      debug:
+        msg:
+          - "slurmctld: {{ slurmctld_status.status.ActiveState }}"
+          - "slurmdbd: {{ slurmdbd_status.status.ActiveState }}"
+
+    - name: Check cluster nodes
+      shell: sinfo -N -o "%N %T %E"
+      register: sinfo_output
+      changed_when: false
+
+    - name: Display node status
+      debug:
+        msg: "{{ sinfo_output.stdout_lines }}"
+
+    - name: Check for idle nodes
+      shell: sinfo -t idle -N -h | wc -l
+      register: idle_nodes
+      changed_when: false
+
+    - name: Display idle node count
+      debug:
+        msg: "{{ idle_nodes.stdout }} nodes are in idle state"
+
+    - name: Check partition information
+      shell: sinfo -s
+      register: partition_info
+      changed_when: false
+
+    - name: Display partition status
+      debug:
+        msg: "{{ partition_info.stdout_lines }}"
+
+    - name: Test accounting database
+      shell: sacctmgr show cluster -P
+      register: accounting_test
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display accounting status
+      debug:
+        msg: "{{ accounting_test.stdout_lines }}"
+
+- name: Verify Slurm on Compute Nodes
+  hosts: gpu_bootstrap
+  become: yes
+  serial: 5
+
+  tasks:
+    - name: Check slurmd service status
+      systemd:
+        name: slurmd
+      register: slurmd_status
+
+    - name: Check munge service status
+      systemd:
+        name: munge
+      register: munge_status
+
+    - name: Test munge authentication
+      shell: munge -n | unmunge
+      register: munge_test
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Check GPU availability
+      shell: nvidia-smi -L 2>/dev/null | wc -l
+      register: gpu_check
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display compute node status
+      debug:
+        msg:
+          - "Node: {{ inventory_hostname }}"
+          - "slurmd: {{ slurmd_status.status.ActiveState }}"
+          - "munge: {{ munge_status.status.ActiveState }}"
+          - "munge_test: {{ 'OK' if munge_test.rc == 0 else 'FAILED' }}"
+          - "GPUs detected: {{ gpu_check.stdout }}"

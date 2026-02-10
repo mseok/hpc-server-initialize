@@ -1,0 +1,227 @@
+---
+# ============================================================================
+# SSH authorize ONLY (for NFS-shared /home)
+#
+# - Assumes /home is already NFS-mounted and shared across nodes
+# - Fixes StrictModes-friendly perms for ~/.ssh and authorized_keys
+# - Generates id_ed25519 keypair if missing (runs as root to avoid become_user ACL chmod issue)
+# - Adds each user's own public key into their authorized_keys
+# - Optional: BatchMode test to a compute node
+#
+# Usage:
+#   ansible-playbook -i inventory playbooks/33-2_ssh_authorize_only.yml
+#
+# Notes:
+#   - Do NOT use "--limit gpu01,..." because this play runs on localhost.
+#   - If you want check-mode:
+#       ansible-playbook -i inventory playbooks/33-2_ssh_authorize_only.yml --check
+# ============================================================================
+
+- name: Setup SSH keys for all users in /home (NFS shared)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: true
+
+  vars:
+    home_root: "/home"
+    exclude_dirs_regex: '^(lost\+found)$'
+
+    # StrictModes-friendly permissions (avoid group/other write)
+    home_mode: "0750"
+    ssh_dir_mode: "0700"
+    priv_key_mode: "0600"
+    pub_key_mode: "0644"
+    auth_keys_mode: "0600"
+
+    # Key preference
+    prefer_key_type: "ed25519"   # create ed25519 if no key exists
+
+    # Optional test (set true/false)
+    do_test: false
+    test_count: 3
+    # default: first host in gpu_bootstrap inventory group (if exists)
+    test_node: "{{ (groups.get('gpu_bootstrap', []) | first) | default('') }}"
+
+  tasks:
+    - name: List home directory entries (user candidates)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ls -1 {{ home_root }} 2>/dev/null | grep -v -E '{{ exclude_dirs_regex }}' || true
+      args:
+        executable: /bin/bash
+      register: home_dirs
+      changed_when: false
+
+    - name: Get all system users (passwd)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        getent passwd | cut -d: -f1
+      args:
+        executable: /bin/bash
+      register: passwd_users
+      changed_when: false
+
+    - name: Compute valid users (exist in /home AND in passwd)
+      ansible.builtin.set_fact:
+        valid_users: "{{ home_dirs.stdout_lines | intersect(passwd_users.stdout_lines) | sort }}"
+
+    - name: Show users to process
+      ansible.builtin.debug:
+        msg:
+          - "Users found under {{ home_root }}: {{ home_dirs.stdout_lines | length }}"
+          - "Valid users (also in passwd): {{ valid_users | length }}"
+          - "{{ valid_users }}"
+
+    - name: Ensure each user's home dir is StrictModes-friendly
+      ansible.builtin.file:
+        path: "{{ home_root }}/{{ item }}"
+        state: directory
+        mode: "{{ home_mode }}"
+      loop: "{{ valid_users }}"
+
+    - name: Ensure ~/.ssh exists with correct perms/ownership
+      ansible.builtin.file:
+        path: "{{ home_root }}/{{ item }}/.ssh"
+        state: directory
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "{{ ssh_dir_mode }}"
+      loop: "{{ valid_users }}"
+
+    - name: Detect existing key type per user (ed25519/rsa/none)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        u="{{ item }}"
+        if [ -f "{{ home_root }}/$u/.ssh/id_ed25519.pub" ]; then
+          echo "ed25519"
+        elif [ -f "{{ home_root }}/$u/.ssh/id_rsa.pub" ]; then
+          echo "rsa"
+        else
+          echo "none"
+        fi
+      args:
+        executable: /bin/bash
+      register: key_state
+      changed_when: false
+      loop: "{{ valid_users }}"
+
+    # ----------------------------------------------------------------------
+    # IMPORTANT FIX: generate keys WITHOUT become_user
+    # - avoids: chmod invalid mode 'A+user:...:rx:allow'
+    # ----------------------------------------------------------------------
+    - name: Generate ed25519 keypair if missing (run as root, then chown/chmod)
+      ansible.builtin.command: >
+        ssh-keygen -t ed25519 -f {{ home_root }}/{{ item.item }}/.ssh/id_ed25519 -N ""
+        -C "{{ item.item }}@hpc-cluster"
+      loop: "{{ key_state.results }}"
+      when: item.stdout == "none"
+      args:
+        creates: "{{ home_root }}/{{ item.item }}/.ssh/id_ed25519"
+
+    - name: Fix ownership and permissions for ~/.ssh and keys (id_ed25519/id_rsa if exist)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        u="{{ item }}"
+        d="{{ home_root }}/$u/.ssh"
+
+        # ownership + base perms
+        chown -R "$u:$u" "$d"
+        chmod {{ ssh_dir_mode }} "$d"
+
+        # authorized_keys perms (if exists)
+        [ -f "$d/authorized_keys" ] && chmod {{ auth_keys_mode }} "$d/authorized_keys" || true
+
+        # ed25519 perms (if exist)
+        [ -f "$d/id_ed25519" ] && chmod {{ priv_key_mode }} "$d/id_ed25519" || true
+        [ -f "$d/id_ed25519.pub" ] && chmod {{ pub_key_mode }} "$d/id_ed25519.pub" || true
+
+        # rsa perms (if exist)
+        [ -f "$d/id_rsa" ] && chmod {{ priv_key_mode }} "$d/id_rsa" || true
+        [ -f "$d/id_rsa.pub" ] && chmod {{ pub_key_mode }} "$d/id_rsa.pub" || true
+
+        # ensure home dir is not group/other writable
+        chmod {{ home_mode }} "{{ home_root }}/$u"
+      args:
+        executable: /bin/bash
+      loop: "{{ valid_users }}"
+      changed_when: false
+
+    - name: Ensure authorized_keys exists with correct perms
+      ansible.builtin.file:
+        path: "{{ home_root }}/{{ item }}/.ssh/authorized_keys"
+        state: touch
+        owner: "{{ item }}"
+        group: "{{ item }}"
+        mode: "{{ auth_keys_mode }}"
+      loop: "{{ valid_users }}"
+      changed_when: false
+
+    - name: Read user's public key (prefer ed25519, fallback rsa)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        u="{{ item }}"
+        if [ -f "{{ home_root }}/$u/.ssh/id_ed25519.pub" ]; then
+          cat "{{ home_root }}/$u/.ssh/id_ed25519.pub"
+        elif [ -f "{{ home_root }}/$u/.ssh/id_rsa.pub" ]; then
+          cat "{{ home_root }}/$u/.ssh/id_rsa.pub"
+        else
+          exit 2
+        fi
+      args:
+        executable: /bin/bash
+      register: pubkeys
+      loop: "{{ valid_users }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Add each user's own public key to their authorized_keys
+      ansible.builtin.authorized_key:
+        user: "{{ item.item }}"
+        key: "{{ item.stdout }}"
+        state: present
+      loop: "{{ pubkeys.results }}"
+      when: item.rc == 0
+
+    # Optional sanity checks
+    - name: Show perms for a few users (sample)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        u="{{ item }}"
+        ls -ld "{{ home_root }}/$u" "{{ home_root }}/$u/.ssh" "{{ home_root }}/$u/.ssh/authorized_keys"
+      args:
+        executable: /bin/bash
+      loop: "{{ valid_users[:5] }}"
+      changed_when: false
+
+    # Optional BatchMode test (from master -> one compute node)
+    - name: BatchMode test (first N users -> test_node)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -z "{{ test_node }}" ]; then
+          echo "SKIP: test_node not found (gpu_bootstrap group empty)"
+          exit 0
+        fi
+        # Try ssh as the user to the compute node
+        sudo -u "{{ item }}" ssh \
+          -o StrictHostKeyChecking=no \
+          -o BatchMode=yes \
+          -o ConnectTimeout=5 \
+          "{{ item }}@{{ test_node }}" "hostname" 2>&1 || echo "FAILED"
+      args:
+        executable: /bin/bash
+      loop: "{{ valid_users[:test_count|int] }}"
+      register: ssh_tests
+      changed_when: false
+      failed_when: false
+      when: do_test | bool
+
+    - name: Show BatchMode test results
+      ansible.builtin.debug:
+        msg: |
+          SSH Test Results (first {{ test_count }} users -> {{ test_node }}):
+          {% for r in ssh_tests.results | default([]) %}
+          - {{ r.item }}: {{ 'SUCCESS' if 'FAILED' not in r.stdout else 'FAILED' }}
+          {% endfor %}
+      when: do_test | bool
+

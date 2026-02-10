@@ -1,0 +1,57 @@
+# Run it from the master node:
+# ansible-playbook playbooks/install_uv.yml
+
+- name: Install uv CLI on GPU nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: false
+
+  vars:
+    uv_install_dir: /usr/local/bin
+    uv_install_script_url: https://astral.sh/uv/install.sh
+    uv_version: ""
+    uv_install_environment:
+      UV_INSTALL_DIR: "{{ uv_install_dir }}"
+      UV_LINK_MODE: copy
+      UV_VERSION: "{{ uv_version if uv_version | length > 0 else omit }}"
+
+  tasks:
+    - name: Ensure curl is installed
+      ansible.builtin.apt:
+        name: curl
+        state: present
+        update_cache: false
+
+    - name: Download uv installer script
+      ansible.builtin.get_url:
+        url: "{{ uv_install_script_url }}"
+        dest: /tmp/install-uv.sh
+        mode: '0755'
+        force: true
+
+    - name: Check current uv version (if any)
+      ansible.builtin.command: "{{ uv_install_dir }}/uv --version"
+      register: uv_current_version
+      ignore_errors: true
+      changed_when: false
+
+    - name: Install or update uv
+      ansible.builtin.command: /bin/sh /tmp/install-uv.sh
+      environment: "{{ uv_install_environment }}"
+      when: uv_current_version.rc != 0 or (uv_version | length > 0 and ('uv' ~ uv_version) not in uv_current_version.stdout)
+
+    - name: Ensure uv binary permissions
+      ansible.builtin.file:
+        path: "{{ uv_install_dir }}/uv"
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Verify uv installation
+      ansible.builtin.command: "{{ uv_install_dir }}/uv --version"
+      register: uv_version_result
+      changed_when: false
+
+    - name: Display uv version
+      ansible.builtin.debug:
+        msg: "uv version on {{ inventory_hostname }}: {{ uv_version_result.stdout }}"

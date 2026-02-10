@@ -1,0 +1,9 @@
+---
+# SSH user used on managed nodes
+hpc_ssh_user: "{{ cluster_admin_user }}"
+
+# Path to store SSH key on control node
+hpc_ssh_key_path: "{{ lookup('env','HOME') + '/.ssh/id_rsa' }}"
+
+# Optional: set this through Vault or environment-specific vars
+# ansible_become_password: "CHANGE_ME_SUDO_PASSWORD"

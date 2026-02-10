@@ -1,0 +1,340 @@
+---
+# ============================================================================
+# 전체 /home 디렉토리 NFS 마운트 및 SSH 키 설정 Playbook
+# ============================================================================
+#
+# 용도:
+#   - 로그인 노드의 /home 디렉토리를 모든 컴퓨트 노드에 NFS로 마운트
+#   - 모든 사용자의 SSH 키를 자동으로 설정하여 패스워드 없이 접속 가능
+#
+# 사용법:
+#   # gpu13만 적용
+#   ansible-playbook playbooks/33_mount_all_homes.yml --limit gpu13
+#
+#   # compute cluster nodes 모두 적용
+#   ansible-playbook playbooks/33_mount_all_homes.yml
+#
+#   # 특정 노드들만 적용
+#   ansible-playbook playbooks/33_mount_all_homes.yml --limit gpu13,gpu14,gpu15
+#
+# 주의사항:
+#   - 컴퓨트 노드의 기존 /home 디렉토리는 /home.local_backup으로 백업됩니다
+#   - {{ cluster_admin_user }} 계정과 패스워드가 필요합니다
+#   - 첫 실행 시: ansible-playbook ... -e "ansible_ssh_pass=PASSWORD"
+#
+# ============================================================================
+
+- name: Setup NFS server on master node
+  hosts: master
+  gather_facts: false
+  become: true
+  connection: local
+  tasks:
+    - name: Check if NFS server is already installed
+      command: dpkg -l nfs-kernel-server
+      register: nfs_server_check
+      failed_when: false
+      changed_when: false
+
+    - name: Install NFS server packages
+      apt:
+        name:
+          - nfs-kernel-server
+        state: present
+        update_cache: false
+      when: nfs_server_check.rc != 0
+
+    - name: Check if /home is already exported
+      shell: exportfs -v | grep -q "^/home" && echo "exists" || echo "not_exists"
+      register: home_export_check
+      changed_when: false
+
+    - name: Backup existing /etc/exports
+      copy:
+        src: /etc/exports
+        dest: /etc/exports.backup_{{ ansible_date_time.epoch }}
+        remote_src: true
+      when: home_export_check.stdout == "not_exists"
+
+    - name: Add /home to NFS exports
+      lineinfile:
+        path: /etc/exports
+        line: "/home {{ cluster_private_cidr }}(rw,sync,no_subtree_check,no_root_squash)"
+        create: false
+      when: home_export_check.stdout == "not_exists"
+
+    - name: Export NFS shares
+      command: exportfs -ra
+      when: home_export_check.stdout == "not_exists"
+
+    - name: Enable and start NFS server
+      systemd:
+        name: nfs-server
+        enabled: true
+        state: started
+
+    - name: Verify NFS export
+      command: exportfs -v
+      register: exportfs_output
+      changed_when: false
+
+    - name: Display NFS exports
+      debug:
+        msg: "{{ exportfs_output.stdout_lines }}"
+
+- name: Mount /home on compute nodes and setup SSH keys
+  hosts: gpu_bootstrap
+  gather_facts: false
+  become: true
+  vars:
+    ansible_user: {{ cluster_admin_user }}
+    nfs_server: "{{ cluster_controller_private_ip }}"
+    nfs_export: "/home"
+    mount_point: "/home"
+    backup_dir: "/home.local_backup"
+
+  tasks:
+    - name: Install NFS client packages
+      apt:
+        name:
+          - nfs-common
+        state: present
+        update_cache: false
+
+    - name: Check if /home is already NFS mounted
+      shell: mount | grep -q "{{ nfs_server }}:{{ nfs_export }} on {{ mount_point }}" && echo "mounted" || echo "not_mounted"
+      register: mount_check
+      changed_when: false
+
+    - name: Display mount status
+      debug:
+        msg: "/home is already NFS mounted on {{ inventory_hostname }}"
+      when: mount_check.stdout == "mounted"
+
+    - name: Stop if already mounted
+      meta: end_host
+      when: mount_check.stdout == "mounted"
+
+    - name: Check if backup directory already exists
+      stat:
+        path: "{{ backup_dir }}"
+      register: backup_exists
+
+    - name: Fail if backup directory already exists
+      fail:
+        msg: |
+          WARNING: {{ backup_dir }} already exists on {{ inventory_hostname }}!
+          This suggests /home was previously backed up.
+
+          Please manually check:
+            ssh {{ inventory_hostname }} "ls -la {{ backup_dir }}"
+
+          To proceed, either:
+            1. Remove the backup: ssh {{ inventory_hostname }} "sudo rm -rf {{ backup_dir }}"
+            2. Rename it: ssh {{ inventory_hostname }} "sudo mv {{ backup_dir }} {{ backup_dir }}.old"
+
+          Then re-run this playbook.
+      when: backup_exists.stat.exists
+
+    - name: Backup existing /home directory
+      command: mv {{ mount_point }} {{ backup_dir }}
+      args:
+        creates: "{{ backup_dir }}"
+
+    - name: Create new /home mount point
+      file:
+        path: "{{ mount_point }}"
+        state: directory
+        mode: '0755'
+
+    - name: Check if /home is in fstab
+      shell: grep -q "{{ nfs_server }}:{{ nfs_export }}" /etc/fstab && echo "exists" || echo "not_exists"
+      register: fstab_check
+      changed_when: false
+
+    - name: Add NFS mount to /etc/fstab
+      lineinfile:
+        path: /etc/fstab
+        line: "{{ nfs_server }}:{{ nfs_export }} {{ mount_point }} nfs rw,sync,hard,intr 0 0"
+        state: present
+      when: fstab_check.stdout == "not_exists"
+
+    - name: Mount /home from NFS server
+      command: mount -a
+
+    - name: Verify /home is mounted
+      command: df -h {{ mount_point }}
+      register: df_output
+      changed_when: false
+
+    - name: Display mount verification
+      debug:
+        msg: "{{ df_output.stdout_lines }}"
+
+    - name: List users in /home
+      shell: ls -1 {{ mount_point }} | grep -v "lost+found" || true
+      register: home_users
+      changed_when: false
+
+    - name: Display users found
+      debug:
+        msg: "Users in /home: {{ home_users.stdout_lines }}"
+
+- name: Setup SSH keys for all users
+  hosts: master
+  gather_facts: false
+  become: true
+  connection: local
+  tasks:
+    - name: Get list of all users in /home
+      shell: ls -1 /home | grep -v "lost+found" || true
+      register: all_users
+      changed_when: false
+
+    - name: Display users to process
+      debug:
+        msg: "Processing SSH keys for {{ all_users.stdout_lines | length }} users"
+
+    - name: Check and setup SSH keys for each user
+      block:
+        - name: Check if user has SSH key
+          stat:
+            path: "/home/{{ item }}/.ssh/id_rsa.pub"
+          register: user_pubkey
+          loop: "{{ all_users.stdout_lines }}"
+
+        - name: Ensure .ssh directory exists for users without keys
+          file:
+            path: "/home/{{ item.item }}/.ssh"
+            state: directory
+            owner: "{{ item.item }}"
+            group: "{{ item.item }}"
+            mode: '0700'
+          loop: "{{ user_pubkey.results }}"
+          when: not item.stat.exists
+
+        - name: Generate SSH key for users without keys
+          command: ssh-keygen -t rsa -b 4096 -f /home/{{ item.item }}/.ssh/id_rsa -N "" -C "{{ item.item }}@hpc-cluster"
+          become_user: "{{ item.item }}"
+          loop: "{{ user_pubkey.results }}"
+          when: not item.stat.exists
+          args:
+            creates: "/home/{{ item.item }}/.ssh/id_rsa"
+
+        - name: Set correct ownership for SSH private key
+          file:
+            path: "/home/{{ item.item }}/.ssh/id_rsa"
+            owner: "{{ item.item }}"
+            group: "{{ item.item }}"
+            mode: '0600'
+          loop: "{{ user_pubkey.results }}"
+          when: not item.stat.exists
+
+        - name: Set correct ownership for SSH public key
+          file:
+            path: "/home/{{ item.item }}/.ssh/id_rsa.pub"
+            owner: "{{ item.item }}"
+            group: "{{ item.item }}"
+            mode: '0644'
+          loop: "{{ user_pubkey.results }}"
+          when: not item.stat.exists
+
+        - name: Read all users' public keys
+          slurp:
+            src: "/home/{{ item }}/.ssh/id_rsa.pub"
+          register: all_pubkeys
+          loop: "{{ all_users.stdout_lines }}"
+
+        - name: Ensure authorized_keys exists for each user
+          file:
+            path: "/home/{{ item }}/.ssh/authorized_keys"
+            state: touch
+            owner: "{{ item }}"
+            group: "{{ item }}"
+            mode: '0600'
+          loop: "{{ all_users.stdout_lines }}"
+          changed_when: false
+
+        - name: Add each user's own public key to their authorized_keys
+          authorized_key:
+            user: "{{ item.item }}"
+            key: "{{ item.content | b64decode }}"
+            state: present
+          loop: "{{ all_pubkeys.results }}"
+          when: item.content is defined
+
+        - name: Display SSH setup summary
+          debug:
+            msg: |
+              SSH keys setup completed for {{ all_users.stdout_lines | length }} users:
+              {{ all_users.stdout_lines | join(', ') }}
+
+              All users can now SSH to compute nodes without passwords.
+
+- name: Verify SSH access from master to compute nodes
+  hosts: master
+  gather_facts: false
+  become: false
+  connection: local
+  tasks:
+    - name: Get list of all users
+      shell: ls -1 /home | grep -v "lost+found" || true
+      register: verify_users
+      changed_when: false
+
+    - name: Test SSH access for each user (sample test)
+      shell: sudo -u {{ item }} ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=5 {{ groups['gpu_bootstrap'][0] }} "hostname" 2>&1 || echo "FAILED"
+      register: ssh_tests
+      loop: "{{ verify_users.stdout_lines[:3] }}"  # Test first 3 users only
+      changed_when: false
+      failed_when: false
+
+    - name: Display SSH test results
+      debug:
+        msg: |
+          SSH Test Results (first 3 users):
+          {% for result in ssh_tests.results %}
+          - {{ result.item }}: {{ 'SUCCESS' if 'FAILED' not in result.stdout else 'FAILED' }}
+          {% endfor %}
+
+- name: Final summary
+  hosts: master
+  gather_facts: false
+  become: false
+  connection: local
+  tasks:
+    - name: Display completion message
+      debug:
+        msg: |
+          ============================================================================
+          ✓ NFS /home mount setup completed successfully!
+          ============================================================================
+
+          What was done:
+          1. ✓ NFS server configured on master node ({{ cluster_controller_private_ip }})
+          2. ✓ /home exported to {{ cluster_private_cidr }} network
+          3. ✓ Compute nodes mounted master:/home as /home
+          4. ✓ Original /home directories backed up to /home.local_backup
+          5. ✓ SSH keys generated for all users
+          6. ✓ SSH keys added to authorized_keys
+
+          Nodes configured:
+          {{ groups['gpu_bootstrap'] | join(', ') }}
+
+          Testing:
+          # SSH to any compute node as any user (no password)
+          ssh <username>@<compute_node>
+
+          # Submit Slurm job with logs in home directory
+          sbatch -o ~/logs/job_%j.log your_script.sh
+
+          # Monitor logs in real-time from login node
+          tail -f ~/logs/job_*.log
+
+          Backup locations (on each compute node):
+          /home.local_backup  - Original local home directories
+
+          To restore a specific user's local data:
+          ssh <node> "sudo cp -r /home.local_backup/<username>/.bashrc /home/<username>/"
+
+          ============================================================================

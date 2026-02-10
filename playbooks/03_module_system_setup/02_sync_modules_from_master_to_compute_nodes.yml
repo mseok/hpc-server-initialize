@@ -1,0 +1,84 @@
+---
+- name: Synchronize Modules from Master to Compute Nodes
+  hosts: gpu_01_04
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user: {{ cluster_admin_user }}
+    ansible_ssh_password_mechanism: sshpass
+
+  tasks:
+    - name: Validate ansible_ssh_pass is provided for sshpass rsync
+      assert:
+        that:
+          - ansible_ssh_pass is defined
+          - ansible_ssh_pass | length > 0
+        fail_msg: >
+          ansible_ssh_pass is required. Provide it with
+          -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" or inventory variables.
+
+    - name: Ensure rsync is installed on compute nodes
+      apt:
+        name: rsync
+        state: present
+        update_cache: false
+
+    - name: Install modules.sh compatibility shim for Lmod
+      copy:
+        dest: /etc/profile.d/modules.sh
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by Ansible - compatibility shim for legacy modules.sh users
+          if [ -r /etc/profile.d/lmod.sh ]; then
+            . /etc/profile.d/lmod.sh
+          elif [ -r /usr/share/modules/init/sh ]; then
+            . /usr/share/modules/init/sh
+          fi
+
+    - name: Push modules from master to compute node
+      shell: |
+        sshpass -p '{{ ansible_ssh_pass }}' rsync -az --delete --stats \
+          --exclude='/containers/.apptainer_cache/***' \
+          --exclude='/containers/.singularity_cache/***' \
+          -e "ssh -o StrictHostKeyChecking=no" \
+          /staging/modules/ {{ ansible_user }}@{{ ansible_host | default(inventory_hostname) }}:/tmp/modules_staging/
+      delegate_to: localhost
+      become: false
+
+    - name: Sync from tmp to /applications/modules with sudo
+      shell: |
+        rsync -a /tmp/modules_staging/ /applications/modules/ && rm -rf /tmp/modules_staging/
+      become: true
+
+    - name: Set ownership to root for all modules
+      shell: |
+        chown -R root:root /applications/modules
+      become: true
+
+    - name: Fix setuid bit on container runtime binaries
+      shell: |
+        find /applications/modules -name "starter-suid" -exec chmod 4755 {} \;
+      become: true
+
+    - name: Set proper permissions on synchronized directories (non-recursive to preserve setuid)
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /applications/modules
+        - /applications/modules/modulefiles
+        - /applications/modules/software
+        - /applications/modules/containers
+
+    - name: Verify modulefiles directory exists
+      stat:
+        path: /applications/modules/modulefiles/Core
+      register: modulepath_check
+      failed_when: not modulepath_check.stat.exists
+
+    - name: Display sync completion
+      debug:
+        msg: "Modules synchronized to {{ inventory_hostname }} successfully"

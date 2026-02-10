@@ -1,0 +1,143 @@
+# Setup local NVMe storage on GPU nodes using LVM
+# 
+# WARNING: Local NVMe storage is EPHEMERAL
+#     - All data will be LOST when VM restarts
+#     - Back up important data to object storage before restart
+
+- name: Setup local NVMe storage on GPU nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: true
+  
+  vars:
+    nvme_devices: "/dev/nvme[0-7]n1"
+    vg_name: "nvme_vg"
+    lv_name: "nvme_lv"
+    mount_point: "/cache"
+    lab_directories:
+      - { name: "team_alpha", group: "team_alpha", mode: "0775" }
+      - { name: "team_delta", group: "team_delta", mode: "0775" }
+      - { name: "team_gamma", group: "team_gamma", mode: "0775" }
+  
+  tasks:
+    - name: Check if NVMe devices exist
+      shell: "ls /dev/nvme[0-7]n1 2>/dev/null | wc -l"
+      register: nvme_count
+      changed_when: false
+      tags: [preflight]
+    
+    - name: Display NVMe device count
+      debug:
+        msg: "Found {{ nvme_count.stdout }} NVMe devices"
+      tags: [preflight]
+    
+    - name: Fail if no NVMe devices found
+      fail:
+        msg: "No NVMe devices found on this node"
+      when: nvme_count.stdout | int == 0
+      tags: [preflight]
+    
+    - name: Install LVM2
+      apt:
+        name: lvm2
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+      tags: [install]
+    
+    - name: Check existing mount
+      shell: "mountpoint -q {{ mount_point }} && echo 'mounted' || echo 'not_mounted'"
+      register: mount_status
+      changed_when: false
+      failed_when: false
+      tags: [cleanup]
+    
+    - name: Unmount if needed
+      command: "umount {{ mount_point }}"
+      when: mount_status.stdout == 'mounted'
+      failed_when: false
+      tags: [cleanup]
+    
+    - name: Remove existing LVM
+      shell: |
+        lvremove -f {{ vg_name }}/{{ lv_name }} 2>/dev/null || true
+        vgremove -f {{ vg_name }} 2>/dev/null || true
+        pvremove -f /dev/nvme[0-7]n1 2>/dev/null || true
+      failed_when: false
+      tags: [cleanup]
+    
+    - name: Create Physical Volumes
+      shell: "pvcreate {{ nvme_devices }}"
+      tags: [lvm]
+    
+    - name: Create Volume Group
+      shell: "vgcreate {{ vg_name }} {{ nvme_devices }}"
+      tags: [lvm]
+    
+    - name: Create Logical Volume
+      command: "lvcreate -l 100%FREE -n {{ lv_name }} {{ vg_name }}"
+      tags: [lvm]
+    
+    - name: Format with ext4
+      filesystem:
+        fstype: ext4
+        dev: "/dev/{{ vg_name }}/{{ lv_name }}"
+        opts: -F
+      tags: [filesystem]
+    
+    - name: Create mount point
+      file:
+        path: "{{ mount_point }}"
+        state: directory
+        mode: '0755'
+      tags: [filesystem]
+    
+    - name: Mount filesystem
+      mount:
+        path: "{{ mount_point }}"
+        src: "/dev/{{ vg_name }}/{{ lv_name }}"
+        fstype: ext4
+        state: mounted
+        opts: defaults,noatime
+        dump: '0'
+        passno: '0'
+      tags: [filesystem]
+    
+    - name: Verify lab groups exist
+      command: "getent group {{ item.group }}"
+      loop: "{{ lab_directories }}"
+      changed_when: false
+      tags: [directories]
+    
+    - name: Create lab directories
+      file:
+        path: "{{ mount_point }}/{{ item.name }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ lab_directories }}"
+      tags: [directories]
+    
+    - name: Set setgid bit
+      file:
+        path: "{{ mount_point }}/{{ item.name }}"
+        state: directory
+        mode: "g+s"
+      loop: "{{ lab_directories }}"
+      tags: [directories]
+
+    - name: Re-apply group ownership (fix NIS sync issue)
+      shell: "chgrp {{ item.group }} {{ mount_point }}/{{ item.name }}"
+      loop: "{{ lab_directories }}"
+      tags: [directories]
+    
+    - name: Display summary
+      debug:
+        msg: |
+          ✓ NVMe storage setup completed
+          Mount: {{ mount_point }}
+          Directories: team_alpha, team_delta, team_gamma
+          WARNING: Ephemeral storage - data lost on VM restart!
+      run_once: true
+

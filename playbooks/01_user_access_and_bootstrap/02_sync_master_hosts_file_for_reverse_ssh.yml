@@ -1,0 +1,46 @@
+---
+# Update /etc/hosts on GPU nodes to enable hostname resolution for master node
+# This is required for GPU nodes to SCP/SSH to the master node
+#
+# Usage:
+#   ansible-playbook playbooks/03_update_hosts_for_reverse_ssh.yml -e "ansible_ssh_pass=PASSWORD"
+#
+# Example for gpu04-29:
+#   ansible-playbook playbooks/03_update_hosts_for_reverse_ssh.yml -e "ansible_ssh_pass=<SET_SSH_PASSWORD>" --limit gpu04,gpu05,gpu06,gpu07,gpu08,gpu09,gpu10,gpu11,gpu12,gpu13,gpu14,gpu15,gpu16,gpu17,gpu18,gpu19,gpu20,gpu21,gpu22,gpu23,gpu24,gpu25,gpu26,gpu27,gpu28,gpu29
+
+- name: Read /etc/hosts from master node
+  hosts: master
+  gather_facts: false
+  become: true
+  connection: local
+  tasks:
+    - name: Read master /etc/hosts file
+      slurp:
+        src: /etc/hosts
+      register: master_hosts_file
+
+- name: Update /etc/hosts on GPU nodes
+  hosts: gpu_bootstrap
+  gather_facts: false
+  become: true
+  vars:
+    ansible_user: {{ cluster_admin_user }}
+  tasks:
+    - name: Copy master /etc/hosts to GPU nodes
+      copy:
+        content: "{{ hostvars['master'].master_hosts_file.content | b64decode }}"
+        dest: /etc/hosts
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+
+    - name: Verify master hostname resolution
+      command: getent hosts master
+      register: master_resolution
+      changed_when: false
+      failed_when: master_resolution.rc != 0
+
+    - name: Display resolution result
+      debug:
+        msg: "Master node resolves to: {{ master_resolution.stdout }}"

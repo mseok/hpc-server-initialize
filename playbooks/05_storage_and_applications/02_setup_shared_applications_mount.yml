@@ -1,0 +1,297 @@
+# Setup applications directory mount on GPU nodes using rclone
+# This playbook mounts elicecloud:eci-0f57acf8-de65-4368-8ab7-ad890655b3e5/applications to /applications
+#
+# Usage:
+#   ansible-playbook playbooks/41_setup_applications_mount.yml
+#
+# Examples:
+#   # Test on single node (dry-run)
+#   ansible-playbook playbooks/41_setup_applications_mount.yml --limit gpu05 --check
+#
+#   # Deploy to single node
+#   ansible-playbook playbooks/41_setup_applications_mount.yml --limit gpu05
+#
+#   # Deploy to all gpu_bootstrap nodes (compute cluster nodes)
+#   ansible-playbook playbooks/41_setup_applications_mount.yml
+#
+#   # Deploy with verbose output
+#   ansible-playbook playbooks/41_setup_applications_mount.yml -v
+#
+# What this playbook does:
+#   1. Verify rclone and dependencies are installed (reuse from storage setup)
+#   2. Backup existing /applications directory if it exists
+#   3. Create /applications mount point
+#   4. Deploy systemd service for automatic mounting
+#   5. Enable and start mount service
+#   6. Verify mount is working
+#   7. Test read/write permissions
+#
+# Note:
+#   - Targets gpu_bootstrap group by default (compute cluster nodes)
+#   - Uses systemd for persistent mounts (survives reboots)
+#   - Automatically handles mount conflicts (unmounts before remounting)
+#   - Credentials stored in group_vars/applications.yml
+#   - WARNING: This will replace any existing /applications directory content
+#     with the mounted remote storage
+
+- name: Setup applications mount on GPU nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../group_vars/storage.yml  # Reuse storage credentials and config
+    - ../group_vars/applications.yml
+
+  tasks:
+    # ============================================================
+    # Phase 1: Verify dependencies (should already be installed)
+    # ============================================================
+
+    - name: Check if rclone is installed
+      command: which rclone
+      register: rclone_check
+      failed_when: false
+      changed_when: false
+      tags: [verify]
+
+    - name: Fail if rclone is not installed
+      fail:
+        msg: |
+          rclone is not installed. Please run playbook 40_setup_storage_mount.yml first
+          to install rclone and configure dependencies.
+      when: rclone_check.rc != 0
+      tags: [verify]
+
+    - name: Check if FUSE is configured
+      command: grep -q '^user_allow_other' /etc/fuse.conf
+      register: fuse_check
+      failed_when: false
+      changed_when: false
+      tags: [verify]
+
+    - name: Fail if FUSE is not configured
+      fail:
+        msg: |
+          FUSE is not configured. Please run playbook 40_setup_storage_mount.yml first
+          to configure FUSE.
+      when: fuse_check.rc != 0
+      tags: [verify]
+
+    # ============================================================
+    # Phase 2: Backup existing /applications directory
+    # ============================================================
+
+    - name: Check if /applications exists and is not a mount
+      stat:
+        path: /applications
+      register: apps_dir_stat
+      tags: [backup]
+
+    - name: Check if /applications is already mounted
+      shell: "mountpoint -q /applications && echo 'mounted' || echo 'not_mounted'"
+      register: apps_mount_check
+      changed_when: false
+      failed_when: false
+      tags: [backup]
+
+    - name: Backup existing /applications directory if needed
+      command: "mv /applications /applications.backup.{{ ansible_date_time.epoch }}"
+      when:
+        - apps_dir_stat.stat.exists
+        - apps_mount_check.stdout == 'not_mounted'
+        - apps_dir_stat.stat.isdir
+      tags: [backup]
+
+    - name: Unmount existing /applications mount if present
+      command: "umount /applications"
+      when: apps_mount_check.stdout == 'mounted'
+      failed_when: false
+      tags: [backup, unmount]
+
+    # ============================================================
+    # Phase 3: Create mount point directory
+    # ============================================================
+
+    - name: Get admin user home directory
+      shell: "getent passwd {{ apps_admin_user }} | cut -d: -f6"
+      register: admin_home_result
+      changed_when: false
+      tags: [config]
+
+    - name: Set admin home directory fact
+      set_fact:
+        apps_admin_home: "{{ admin_home_result.stdout }}"
+        apps_admin_uid: "{{ lookup('pipe', 'id -u ' + apps_admin_user) }}"
+      tags: [config]
+
+    - name: Create /applications mount point directory
+      file:
+        path: "{{ apps_mount.path }}"
+        state: directory
+        owner: "{{ apps_admin_user }}"
+        group: "{{ apps_mount.group }}"
+        mode: "{{ apps_mount.mode }}"
+      tags: [dirs]
+
+    # ============================================================
+    # Phase 4: Deploy systemd service file
+    # ============================================================
+
+    - name: Get GID for applications group
+      shell: "getent group {{ apps_mount.group }} | cut -d: -f3"
+      register: apps_group_gid
+      changed_when: false
+      tags: [systemd]
+
+    - name: Deploy systemd service file for applications mount
+      template:
+        src: ../files/systemd/rclone-mount-applications.service.j2
+        dest: "/etc/systemd/system/rclone-mount-applications.service"
+        owner: root
+        group: root
+        mode: '0644'
+      vars:
+        item: "{{ apps_mount | combine({'gid': apps_group_gid.stdout}) }}"
+        storage_admin_home: "{{ apps_admin_home }}"
+        storage_admin_uid: "{{ apps_admin_uid }}"
+        storage_s3_bucket: "{{ apps_s3_bucket }}"
+      tags: [systemd]
+      notify: Reload systemd
+
+    # ============================================================
+    # Phase 5: Enable and start mount service
+    # ============================================================
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+      tags: [systemd, mount]
+
+    - name: Enable applications mount service
+      systemd:
+        name: rclone-mount-applications.service
+        enabled: yes
+      tags: [systemd, mount]
+
+    - name: Start applications mount service
+      systemd:
+        name: rclone-mount-applications.service
+        state: started
+      register: mount_result
+      tags: [systemd, mount]
+
+    - name: Wait for mount to be ready
+      wait_for:
+        timeout: 10
+      tags: [mount, verify]
+
+    # ============================================================
+    # Phase 6: Verify mount
+    # ============================================================
+
+    - name: Verify /applications is mounted
+      command: "mountpoint -q /applications"
+      register: mount_verify
+      changed_when: false
+      tags: [verify]
+
+    - name: Check mount status with df
+      command: df -h /applications
+      register: df_output
+      changed_when: false
+      tags: [verify]
+
+    - name: Display mount status
+      debug:
+        msg: |
+          ✓ Applications mount verification completed
+
+          Mount point: /applications
+          {{ df_output.stdout }}
+      tags: [verify]
+
+    - name: List /applications contents
+      command: ls -la /applications
+      register: apps_contents
+      changed_when: false
+      tags: [verify]
+
+    - name: Display /applications directory structure
+      debug:
+        msg: |
+          ✓ /applications directory structure:
+          {{ apps_contents.stdout }}
+      tags: [verify]
+
+    # ============================================================
+    # Phase 7: Permission testing
+    # ============================================================
+
+    - name: Test read access to /applications
+      command: "ls /applications"
+      register: read_test
+      changed_when: false
+      failed_when: false
+      tags: [verify, test]
+
+    - name: Display read test result
+      debug:
+        msg: |
+          ✓ Read access test for /applications:
+          Result: {{ 'SUCCESS' if read_test.rc == 0 else 'FAILED' }}
+      tags: [verify, test]
+
+    - name: Test write permissions for /applications
+      shell: |
+        su - {{ apps_admin_user }} -c "touch /applications/.test_write_$(date +%s) && echo 'SUCCESS' || echo 'FAILED'"
+      register: write_test
+      changed_when: false
+      failed_when: false
+      tags: [verify, test]
+
+    - name: Display write test result
+      debug:
+        msg: |
+          ✓ Write permission test for /applications:
+          Result: {{ write_test.stdout }}
+      tags: [verify, test]
+
+    # ============================================================
+    # Phase 8: Display summary
+    # ============================================================
+
+    - name: Display setup completion summary
+      debug:
+        msg: |
+          ════════════════════════════════════════════════════════════
+          ✓ Applications mount setup completed successfully!
+          ════════════════════════════════════════════════════════════
+
+          Summary:
+          - Mount point: {{ apps_mount.path }}
+          - Remote path: elicecloud:{{ apps_s3_bucket }}/{{ apps_mount.prefix }}
+          - Admin user: {{ apps_admin_user }}
+          - Permissions: {{ apps_mount.mode }} ({{ 'read-only' if apps_mount.read_only else 'read-write' }})
+          - Service: rclone-mount-applications.service
+
+          Mount details:
+          {{ df_output.stdout }}
+
+          Next steps:
+          1. Verify mount: df -h | grep rclone
+          2. Check service status: systemctl status rclone-mount-applications.service
+          3. View logs: journalctl -u rclone-mount-applications.service
+          4. Test access: ls -la /applications
+
+          Note: Mount will persist across reboots (systemd managed)
+
+          WARNING: Any previous /applications content has been backed up
+          to /applications.backup.<timestamp> (if it existed)
+          ════════════════════════════════════════════════════════════
+      run_once: true
+      tags: [summary]
+
+  handlers:
+    - name: Reload systemd
+      systemd:
+        daemon_reload: yes

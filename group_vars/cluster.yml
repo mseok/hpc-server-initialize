@@ -1,0 +1,12 @@
+---
+# Cluster identity values (sanitize-safe defaults)
+cluster_admin_user: "CHANGE_ME_ADMIN_USER"
+cluster_primary_user: "CHANGE_ME_PRIMARY_USER"
+
+# Network values
+cluster_controller_host: "controller"
+cluster_controller_private_ip: "192.0.2.10"
+cluster_private_cidr: "192.0.2.0/24"
+
+# Generic group labels used in templates
+cluster_default_team_group: "cluster_team"

@@ -1,0 +1,44 @@
+---
+# Playbook: 06_slurm_install_compute.yml
+# Description: Install and configure Slurm on GPU compute nodes (gpu05-gpu29)
+# Usage: ansible-playbook playbooks/06_slurm_install_compute.yml \
+#          -e "ansible_user={{ cluster_admin_user }}" -e "ansible_become_pass=<SET_SSH_PASSWORD>" --ask-pass
+
+- name: Install and Configure Slurm on Compute Nodes
+  hosts: gpu_bootstrap
+  become: yes
+  vars_files:
+    - ../group_vars/slurm.yml
+
+  tasks:
+    - name: Deploy slurm.conf to compute nodes
+      copy:
+        src: /etc/slurm/slurm.conf
+        dest: "{{ slurm_conf_dir }}/slurm.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart slurmd
+
+    - name: Enable and start slurmd service
+      systemd:
+        name: slurmd
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Verify slurmd is running
+      systemd:
+        name: slurmd
+        state: started
+      register: slurmd_status
+
+    - name: Display compute node status
+      debug:
+        msg: "Slurmd on {{ inventory_hostname }} is {{ slurmd_status.status.ActiveState }}"
+
+  handlers:
+    - name: restart slurmd
+      systemd:
+        name: slurmd
+        state: restarted

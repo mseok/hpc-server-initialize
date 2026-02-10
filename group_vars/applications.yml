@@ -1,0 +1,19 @@
+---
+# Applications mount configuration
+
+apps_s3_access_key: "{{ vault_storage_s3_access_key }}"
+apps_s3_secret_key: "{{ vault_storage_s3_secret_key }}"
+apps_s3_endpoint: "https://CHANGE_ME_STORAGE_ENDPOINT"
+apps_s3_bucket: "CHANGE_ME_STORAGE_BUCKET"
+
+apps_mount:
+  name: applications
+  path: /applications
+  prefix: applications
+  group: root
+  mode: "0755"
+  read_only: false
+  dir_perms: "0755"
+  file_perms: "0644"
+
+apps_admin_user: "{{ cluster_admin_user }}"

@@ -1,0 +1,19 @@
+---
+- name: Recovery Template
+  hosts: "{{ target_hosts | default('compute_bootstrap') }}"
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_user: "{{ cluster_admin_user }}"
+
+  tasks:
+    - name: Show target context
+      ansible.builtin.debug:
+        msg:
+          - "Runbook: {{ recovery_runbook_id | default('CHANGE_ME_RUNBOOK_ID') }}"
+          - "Target hosts: {{ ansible_play_hosts_all }}"
+
+    - name: Add recovery actions here
+      ansible.builtin.debug:
+        msg: "Implement sanitized recovery actions for this incident."

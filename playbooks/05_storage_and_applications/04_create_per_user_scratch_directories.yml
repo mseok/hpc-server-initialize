@@ -1,0 +1,124 @@
+---
+# Create /scratch/{user} directories for all existing users on compute nodes
+# This playbook creates individual scratch directories for each user on all compute nodes
+#
+# Usage:
+#   ansible-playbook playbooks/50_create_user_scratch_dirs.yml
+#
+# Examples:
+#   # Target all compute nodes (default gpu_bootstrap: compute cluster nodes)
+#   ansible-playbook playbooks/50_create_user_scratch_dirs.yml
+#
+#   # Target specific nodes only
+#   ansible-playbook playbooks/50_create_user_scratch_dirs.yml --limit 'gpu05,gpu06,gpu07'
+#
+#   # Exclude specific nodes
+#   ansible-playbook playbooks/50_create_user_scratch_dirs.yml --limit 'gpu_bootstrap:!gpu31:!gpu32'
+#
+# What this playbook does:
+#   - Gets list of all real users (UID >= 1000) on each compute node
+#   - Creates /scratch/{username} directory for each user
+#   - Sets ownership to the user (user:user's primary group)
+#   - Sets permissions to 0700 (only user can access)
+#
+# Note:
+#   - Targets gpu_bootstrap group by default (compute cluster nodes)
+#   - Excludes system users (UID < 1000)
+#   - Preserves existing directories without overwriting
+#   - Safe to run multiple times (idempotent)
+
+- name: Create user scratch directories on compute nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user: {{ cluster_admin_user }}
+  tasks:
+    - name: Ensure /scratch base directory exists
+      file:
+        path: /scratch
+        state: directory
+        mode: '0755'
+        owner: root
+        group: root
+
+    - name: Get list of real users (UID >= 1000, excluding nobody)
+      shell: |
+        getent passwd | awk -F: '$3 >= 1000 && $1 != "nobody" {print $1":"$3":"$4}'
+      register: user_list
+      changed_when: false
+
+    - name: Parse user information
+      set_fact:
+        users_data: "{{ users_data | default([]) + [{'username': item.split(':')[0], 'uid': item.split(':')[1], 'gid': item.split(':')[2]}] }}"
+      loop: "{{ user_list.stdout_lines }}"
+      when: user_list.stdout_lines | length > 0
+
+    - name: Display users found on this node
+      debug:
+        msg: "Found {{ users_data | default([]) | length }} users on {{ inventory_hostname }}: {{ users_data | default([]) | map(attribute='username') | list | join(', ') }}"
+
+    - name: Create /scratch/{user} directories
+      file:
+        path: "/scratch/{{ item.username }}"
+        state: directory
+        owner: "{{ item.username }}"
+        group: "{{ item.gid }}"
+        mode: '0700'
+      loop: "{{ users_data | default([]) }}"
+      when: users_data is defined and users_data | length > 0
+
+    - name: Verify scratch directories were created
+      stat:
+        path: "/scratch/{{ item.username }}"
+      register: scratch_verify
+      loop: "{{ users_data | default([]) }}"
+      when: users_data is defined and users_data | length > 0
+
+    - name: Display creation summary for this node
+      debug:
+        msg: |
+          ✓ Scratch directories created on {{ inventory_hostname }}:
+          {% for item in users_data | default([]) %}
+          - /scratch/{{ item.username }} (owner: {{ item.username }}, permissions: 0700)
+          {% endfor %}
+      when: users_data is defined and users_data | length > 0
+
+- name: Display final summary
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  run_once: true
+  tasks:
+    - name: Collect all users across all nodes
+      set_fact:
+        all_users: "{{ all_users | default([]) + hostvars[item].users_data | default([]) | map(attribute='username') | list }}"
+      loop: "{{ groups['gpu_bootstrap'] }}"
+
+    - name: Get unique user list
+      set_fact:
+        unique_users: "{{ all_users | default([]) | unique | sort }}"
+
+    - name: Display final summary
+      debug:
+        msg: |
+          ========================================
+          Scratch Directory Creation Summary
+          ========================================
+          Nodes processed: {{ groups['gpu_bootstrap'] | length }}
+          Unique users found: {{ unique_users | default([]) | length }}
+
+          User list: {{ unique_users | default([]) | join(', ') }}
+
+          ✓ All users now have private scratch directories on their respective nodes:
+            - Location: /scratch/{username}
+            - Permissions: 0700 (user-only access)
+            - Ownership: {username}:{user's primary group}
+
+          Verification:
+            # Check on a compute node
+            ansible gpu05 -m shell -a "ls -la /scratch"
+
+            # Check a specific user's scratch directory
+            ansible gpu_bootstrap -m shell -a "ls -ld /scratch/{{ cluster_primary_user }}"
+          ========================================

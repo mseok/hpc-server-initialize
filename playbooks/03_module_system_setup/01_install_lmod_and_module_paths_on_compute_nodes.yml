@@ -1,0 +1,74 @@
+---
+- name: Setup Lmod Module System on Compute Nodes
+  hosts: gpu_bootstrap
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Install Lmod package
+      apt:
+        name: lmod
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install modules.sh compatibility shim for Lmod
+      copy:
+        dest: /etc/profile.d/modules.sh
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by Ansible - compatibility shim for legacy modules.sh users
+          if [ -r /etc/profile.d/lmod.sh ]; then
+            . /etc/profile.d/lmod.sh
+          elif [ -r /usr/share/modules/init/sh ]; then
+            . /usr/share/modules/init/sh
+          fi
+
+    - name: Create /applications/modules directory structure
+      file:
+        path: "/applications/modules/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - modulefiles/Core
+        - modulefiles/Compiler
+        - modulefiles/MPI
+        - modulefiles/CUDA
+        - modulefiles/Apps
+        - software
+        - containers
+        - src
+
+    - name: Deploy site modules profile script
+      copy:
+        dest: /etc/profile.d/z10_site_modules.sh
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # All comments are in English
+          # Default final root and staging root
+          # On compute nodes, use /applications/modules (rsync destination)
+          export SITE_MODULES_ROOT="/applications/modules"
+          export SITE_STAGING_ROOT="/applications/modules"
+
+          # Lmod base module path (Core tree only here; deeper trees are exposed by modulefiles)
+          if command -v module >/dev/null 2>&1; then
+            module use ${SITE_MODULES_ROOT}/modulefiles/Core
+          fi
+
+          # Convenience: 'ml' short alias exists when lmod package is installed
+
+    - name: Verify Lmod is installed
+      stat:
+        path: /etc/profile.d/lmod.sh
+      register: lmod_check
+      failed_when: not lmod_check.stat.exists
+
+    - name: Display completion message
+      debug:
+        msg: "Lmod module system directories created on {{ inventory_hostname }}"

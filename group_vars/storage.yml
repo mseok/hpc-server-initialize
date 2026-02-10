@@ -1,0 +1,46 @@
+---
+# Shared object storage configuration
+
+storage_s3_access_key: "{{ vault_storage_s3_access_key }}"
+storage_s3_secret_key: "{{ vault_storage_s3_secret_key }}"
+storage_s3_endpoint: "https://CHANGE_ME_STORAGE_ENDPOINT"
+storage_s3_bucket: "CHANGE_ME_STORAGE_BUCKET"
+
+storage_lab_groups:
+  - team_alpha
+  - team_beta
+
+storage_mounts:
+  - name: team_alpha
+    path: /storage/team_alpha
+    prefix: team_alpha
+    group: team_alpha
+    mode: "0770"
+    read_only: false
+
+  - name: team_beta
+    path: /storage/team_beta
+    prefix: team_beta
+    group: team_beta
+    mode: "0770"
+    read_only: false
+
+  - name: shared_read_only
+    path: /storage/shared_read_only
+    prefix: shared
+    group: "{{ cluster_default_team_group }}"
+    mode: "0755"
+    read_only: true
+    file_perms: "0444"
+    dir_perms: "0755"
+
+  - name: shared_rw
+    path: /storage/shared_rw
+    prefix: shared
+    group: "{{ cluster_default_team_group }}"
+    mode: "0775"
+    read_only: false
+    file_perms: "0664"
+    dir_perms: "0775"
+
+storage_admin_user: "{{ cluster_admin_user }}"

@@ -1,0 +1,30 @@
+[Unit]
+Description=RClone mount for applications directory
+After=network-online.target
+Wants=network-online.target
+AssertPathIsDirectory={{ item.path }}
+
+[Service]
+Type=notify
+Environment="RCLONE_CONFIG={{ storage_admin_home }}/.config/rclone/rclone.conf"
+ExecStartPre=/usr/bin/test -d {{ item.path }}
+ExecStartPre=/bin/sh -c '/bin/mountpoint -q {{ item.path }} && /bin/umount {{ item.path }} || true'
+ExecStart=/usr/bin/rclone mount elicecloud:{{ storage_s3_bucket }}/{{ item.prefix }} {{ item.path }} \
+    --config={{ storage_admin_home }}/.config/rclone/rclone.conf \
+    --allow-other \
+    --default-permissions \
+    --vfs-cache-mode writes \
+    --uid {{ storage_admin_uid }} \
+    --gid {{ item.gid }} \
+    --dir-perms {{ item.dir_perms | default('0755') }} \
+    --file-perms {{ item.file_perms | default('0644') }} \
+    --log-level INFO \
+    --log-file /var/log/rclone-{{ item.name }}.log
+ExecStop=/bin/fusermount -uz {{ item.path }}
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

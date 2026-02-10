@@ -1,0 +1,71 @@
+---
+- name: Verify Lmod Module System on All Nodes
+  hosts: all
+  become: false
+  gather_facts: true
+
+  tasks:
+    - name: Source Lmod and check module command availability
+      shell: |
+        source /etc/profile.d/lmod.sh
+        module --version
+      args:
+        executable: /bin/bash
+      register: lmod_version
+      changed_when: false
+
+    - name: Display Lmod version
+      debug:
+        var: lmod_version.stdout_lines
+
+    - name: Check MODULEPATH environment
+      shell: |
+        source /etc/profile.d/lmod.sh
+        source /etc/profile.d/z10_site_modules.sh 2>/dev/null || true
+        echo "$MODULEPATH"
+      args:
+        executable: /bin/bash
+      register: modulepath_output
+      changed_when: false
+
+    - name: Display MODULEPATH
+      debug:
+        msg: "MODULEPATH on {{ inventory_hostname }}: {{ modulepath_output.stdout }}"
+
+    - name: List available modules
+      shell: |
+        source /etc/profile.d/lmod.sh
+        source /etc/profile.d/z10_site_modules.sh 2>/dev/null || true
+        module avail 2>&1 || echo "No modules available yet"
+      args:
+        executable: /bin/bash
+      register: module_avail
+      changed_when: false
+
+    - name: Display available modules
+      debug:
+        msg: "{{ module_avail.stdout_lines }}"
+
+    - name: Test module spider command
+      shell: |
+        source /etc/profile.d/lmod.sh
+        source /etc/profile.d/z10_site_modules.sh 2>/dev/null || true
+        module spider 2>&1 || echo "Module spider executed"
+      args:
+        executable: /bin/bash
+      register: module_spider
+      changed_when: false
+      when: ansible_hostname != "master"
+
+    - name: Verify site modules directory exists
+      stat:
+        path: "{{ '/staging/modules' if inventory_hostname == 'master' else '/applications/modules' }}"
+      register: site_modules_check
+
+    - name: Report module system status
+      debug:
+        msg: >
+          Module system status on {{ inventory_hostname }}:
+          Lmod installed: {{ lmod_version.rc == 0 }}
+          Module directory exists: {{ site_modules_check.stat.exists }}
+          Module directory: {{ site_modules_check.stat.path if site_modules_check.stat.exists else 'NOT FOUND' }}

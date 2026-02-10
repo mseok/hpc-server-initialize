@@ -1,0 +1,259 @@
+---
+# Playbook: 06_slurm_install_compute.yml
+# Description: Install and configure Slurm on GPU compute nodes (gpu05-gpu29)
+# Usage: ansible-playbook playbooks/06_slurm_install_compute.yml \
+#          -e "ansible_user={{ cluster_admin_user }}" -e "ansible_become_pass=<SET_SSH_PASSWORD>" --ask-pass
+
+- name: Install and Configure Slurm on Compute Nodes
+  hosts: gpu_bootstrap
+  become: yes
+  serial: 1
+  vars_files:
+    - ../group_vars/slurm.yml
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install Slurm compute packages
+      apt:
+        name: "{{ slurm_packages.compute }}"
+        state: present
+
+    - name: Install Munge for authentication
+      apt:
+        name: munge
+        state: present
+
+    - name: Create slurm group with specific GID
+      group:
+        name: "{{ slurm_user }}"
+        gid: "{{ slurm_gid }}"
+        state: present
+
+    - name: Create slurm user with specific UID
+      user:
+        name: "{{ slurm_user }}"
+        uid: "{{ slurm_uid }}"
+        group: "{{ slurm_user }}"
+        system: yes
+        create_home: no
+        shell: /bin/false
+
+    - name: Stop munge service before user modification
+      systemd:
+        name: munge
+        state: stopped
+      ignore_errors: yes
+
+    - name: Create munge group if not exists
+      group:
+        name: munge
+        gid: 300
+        state: present
+      ignore_errors: yes
+
+    - name: Create munge user if not exists
+      user:
+        name: munge
+        uid: 300
+        group: munge
+        system: yes
+        create_home: no
+        shell: /bin/false
+      ignore_errors: yes
+
+    - name: Stop munge service if running
+      systemd:
+        name: munge
+        state: stopped
+      ignore_errors: yes
+
+    - name: Ensure munge directory permissions
+      file:
+        path: /etc/munge
+        state: directory
+        owner: munge
+        group: munge
+        mode: '0700'
+
+    - name: Read munge key from master host as base64 with privilege
+      shell: |
+        set -euo pipefail
+        base64 -w0 "{{ munge_key_path }}"
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ groups['master'] | first }}"
+      become: true
+      run_once: true
+      no_log: true
+      register: munge_key_b64
+      changed_when: false
+
+    - name: Write munge key payload to temporary file on compute node
+      copy:
+        content: >-
+          {{
+            hostvars[ansible_play_hosts_all | first].munge_key_b64.stdout
+          }}
+        dest: /tmp/.munge.key.b64
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+
+    - name: Decode and install munge key on compute node
+      shell: |
+        set -euo pipefail
+        base64 -d /tmp/.munge.key.b64 > "{{ munge_key_path }}"
+        chown munge:munge "{{ munge_key_path }}"
+        chmod 0600 "{{ munge_key_path }}"
+        rm -f /tmp/.munge.key.b64
+      args:
+        executable: /bin/bash
+
+    - name: Ensure munge state directory permissions
+      file:
+        path: /var/lib/munge
+        state: directory
+        owner: munge
+        group: munge
+        mode: '0700'
+
+    - name: Ensure munge key permissions
+      file:
+        path: "{{ munge_key_path }}"
+        state: file
+        owner: munge
+        group: munge
+        mode: '0600'
+
+    - name: Ensure munge runtime directory
+      file:
+        path: /var/run/munge
+        state: directory
+        owner: munge
+        group: munge
+        mode: '0755'
+
+    - name: Ensure munge log directory
+      file:
+        path: /var/log/munge
+        state: directory
+        owner: munge
+        group: munge
+        mode: '0700'
+
+    - name: Normalize ownership of munge paths and logfile
+      shell: |
+        set -euo pipefail
+        for p in /etc/munge /var/lib/munge /var/log/munge; do
+          [ -e "$p" ] || continue
+          chown -R munge:munge "$p"
+        done
+        if [ -e /var/log/munge/munged.log ]; then
+          chown munge:munge /var/log/munge/munged.log
+          chmod 0600 /var/log/munge/munged.log
+        else
+          install -m 0600 -o munge -g munge /dev/null /var/log/munge/munged.log
+        fi
+      args:
+        executable: /bin/bash
+
+    - name: Start and enable munge service
+      systemd:
+        name: munge
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Create Slurm configuration directory
+      file:
+        path: "{{ slurm_conf_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Create Slurm spool directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ slurm_user }}"
+        group: "{{ slurm_user }}"
+        mode: '0755'
+      loop:
+        - "{{ slurm_spool_dir }}"
+        - "{{ slurmd_spool_dir }}"
+        - "{{ slurm_log_dir }}"
+
+    - name: Deploy slurm.conf to compute nodes
+      copy:
+        src: /etc/slurm/slurm.conf
+        dest: "{{ slurm_conf_dir }}/slurm.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart slurmd
+
+    - name: Deploy cgroup.conf to compute nodes
+      copy:
+        src: /etc/slurm/cgroup.conf
+        dest: "{{ slurm_conf_dir }}/cgroup.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart slurmd
+
+    - name: Deploy gres.conf to compute nodes
+      copy:
+        src: /etc/slurm/gres.conf
+        dest: "{{ slurm_conf_dir }}/gres.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart slurmd
+
+    - name: Ensure cgroup is mounted
+      shell: |
+        if ! mountpoint -q /sys/fs/cgroup; then
+          mount -t cgroup2 none /sys/fs/cgroup
+        fi
+      args:
+        executable: /bin/bash
+      ignore_errors: yes
+
+    - name: Check for NVIDIA GPUs
+      shell: nvidia-smi -L 2>/dev/null | wc -l
+      register: gpu_count
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Display GPU count
+      debug:
+        msg: "Node {{ inventory_hostname }} has {{ gpu_count.stdout }} GPU(s)"
+
+    - name: Enable and start slurmd service
+      systemd:
+        name: slurmd
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Verify slurmd is running
+      systemd:
+        name: slurmd
+        state: started
+      register: slurmd_status
+
+    - name: Display compute node status
+      debug:
+        msg: "Slurmd on {{ inventory_hostname }} is {{ slurmd_status.status.ActiveState }}"
+
+  handlers:
+    - name: restart slurmd
+      systemd:
+        name: slurmd
+        state: restarted

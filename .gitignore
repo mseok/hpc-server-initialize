@@ -1,0 +1,8 @@
+# Local secrets (do not commit)
+group_vars/secrets.yml
+*.vault
+
+# Runtime artifacts
+*.log
+/tmp/
+.DS_Store
